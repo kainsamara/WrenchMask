@@ -72,7 +72,7 @@ static const char* const modeNames[MODE_COUNT] = {
 
 // ----- состояние режимов -----
 static uint8_t mode = MODE_MAIN;     // текущий режим
-static uint8_t prevMode = MODE_MAIN; // режим до временной анимации
+static uint8_t lastMode = MODE_MAIN; // режим до временной анимации
 static uint8_t picIndex = 0;         // индекс картинки в таблице
 static char text[TEXT_BUFFER_SIZE];  // фраза бегущей строки
 
@@ -101,9 +101,9 @@ static void saveState() {
 }
 
 // Завершение временной анимации: возврат в прежний режим.
-// В отличие от setMode, не затирает prevMode текущим временным режимом.
+// В отличие от setMode, не затирает lastMode текущим временным режимом.
 static void finishAnimation() {
-  mode = (prevMode == MODE_LOWBATT) ? MODE_MAIN : prevMode;
+  mode = (lastMode == MODE_LOWBATT) ? MODE_MAIN : lastMode;
   resetAnimation();
   saveState();
 }
@@ -115,7 +115,7 @@ void begin() {
   if (picIndex >= PIC_COUNT) picIndex = 0;
   mode = Storage::getMode();
   if (mode >= MODE_COUNT) mode = MODE_MAIN;
-  prevMode = mode;
+  lastMode = mode;
   resetAnimation();
 }
 
@@ -260,7 +260,7 @@ void service() {
 
 void setMode(uint8_t newMode) {
   if (newMode >= MODE_COUNT) newMode = MODE_MAIN;
-  if (newMode != mode) prevMode = mode;
+  if (newMode != mode) lastMode = mode;
   mode = newMode;
   resetAnimation();
   saveState();
@@ -324,7 +324,7 @@ const char* getText() {
 
 void triggerLowBatt() {
   if (mode == MODE_LOWBATT) return;
-  prevMode = mode;
+  lastMode = mode;
   mode = MODE_LOWBATT;
   resetAnimation();
 }
