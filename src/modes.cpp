@@ -159,14 +159,18 @@ void service() {
     }
 
     case MODE_TEXT: {
-      // перенос showtext из 1.6: вывод глифа по колонкам со сдвигом буфера
-      if (textCol == FONT_ADVANCE_STEPS) {
+      // перенос showtext из 1.6: вывод глифа по колонкам со сдвигом буфера.
+      // Сравнение >= вместо == и сброс textCol в обеих ветках: раньше после
+      // последнего символа фразы textCol не сбрасывался, дорастал до
+      // переполнения uint8_t, и условие == FONT_ADVANCE_STEPS не срабатывало
+      // ~15 с темноты между проходами строки (A16).
+      if (textCol >= FONT_ADVANCE_STEPS) {
         if (text[textPos + 1] != 0) {
           textPos++;
-          textCol = 0;
         } else {
           textPos = 0;
         }
+        textCol = 0;
       }
       if (millis() - textTimer >= TEXT_STEP_MS) {
         textTimer = millis();

@@ -13,6 +13,7 @@ static const char PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <style>
 :root{color-scheme:dark;--bg:#0F172A;--card:#1B2336;--fg:#F8FAFC;--muted:#94A3B8;--bd:#334155;--ac:#22C55E;--acd:#166534;--err:#EF4444}
 *{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
 body{background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:0 14px 32px;max-width:640px;margin:0 auto}
 header{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:18px 2px 10px;flex-wrap:wrap}
 h1{font-size:1.35rem;letter-spacing:.03em}

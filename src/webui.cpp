@@ -157,10 +157,12 @@ static void handleMode() {
   }
   if (id == MODE_PIC) {
     String pic = server.arg("pic");
-    if (pic == "next") {
-      Modes::nextPic();
-    } else if (pic == "prev") {
-      Modes::prevPic();
+    if (pic == "next" || pic == "prev") {
+      // сначала вход в режим картинки с текущим индексом: листание должно
+      // показывать кадр и сохраняться в NVS даже при постороннем режиме (A18)
+      Modes::setPic(Modes::getPic());
+      if (pic == "next") Modes::nextPic();
+      else Modes::prevPic();
     } else {
       if (!isDigits(pic)) {
         sendOk(false, "Некорректный индекс картинки");
@@ -190,6 +192,9 @@ static void handleText() {
   text = cutUtf8(text, TEXT_BUFFER_SIZE - 1);
   Modes::setText(text);
   Storage::pushHistory(text);
+  // "Запустить" и тап по истории сразу показывают строку: включаем режим
+  // текста (постоянный, попадает в NVS как текущий) (A17)
+  Modes::setMode(MODE_TEXT);
   sendOk(true);
 }
 
