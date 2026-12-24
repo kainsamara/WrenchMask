@@ -4,9 +4,12 @@
 #include "emoticons.h"
 #include "font.h"
 #include "storage.h"
+#include <esp_system.h>
 
 // Режимы работы маски. Анимации перенесены из Wrench Mask 1.6,
 // счетчики итераций loop заменены на тайминги от millis().
+// Кадры пишутся в back-буфер Display и отдаются задаче развертки
+// вызовом present() строго после полного формирования кадра.
 
 namespace Modes {
 
@@ -79,11 +82,25 @@ static float speedMul = ANIM_SPEED_DEFAULT; // множитель скорост
 
 static uint32_t phaseStart = 0;   // millis() старта текущей фазы анимации
 static uint8_t phaseRepeats = 0;  // счетчик повторов временных анимаций
-static uint8_t mainPhase = 0;     // фаза главной анимации: 0 кресты, 1 сдвиг, 2 круги
-static uint8_t mainShifts = 0;    // счетчик сдвигов в фазе 1
+
+// Фазы главной анимации: CROSSES -> GLITCH_OUT -> ZEROS -> GLITCH_IN -> CROSSES.
+// Кресты - основная фаза, нули - короткая пауза, глитчи - рваные переходы.
+enum MainPhase : uint8_t {
+  MAIN_PH_CROSSES,
+  MAIN_PH_GLITCH_OUT,
+  MAIN_PH_ZEROS,
+  MAIN_PH_GLITCH_IN,
+};
+static uint8_t mainPhase = MAIN_PH_CROSSES; // текущая фаза главной анимации
+static uint8_t glitchFrame = 0;             // номер текущего глитч-кадра
 static uint32_t textTimer = 0;    // время последнего шага бегущей строки
 static uint8_t textCol = 0;       // номер выводимого пикселя глифа
 static uint16_t textPos = 0;      // позиция символа во фразе
+
+// Признак "кадр уже на экране": кадр перерисовывается и отдается на показ
+// только при реальном изменении, present() не чаще готового кадра.
+static bool frameShown = false; // для статичных кадров и фаз main
+static bool blinkOn = false;    // последняя показанная фаза мигающих режимов
 
 // Временные режимы: анимации с автовозвратом в постоянный режим.
 // Они не пишутся в NVS и не становятся baseMode, поэтому зацикливание
@@ -99,15 +116,41 @@ static uint32_t animMs(uint32_t base) {
   return (ms < 1.0f) ? 1 : (uint32_t)(ms + 0.5f);
 }
 
+// Полная перерисовка кадра из таблицы картинок с передачей задаче развертки.
+static void showFrame(const uint8_t (*src)[MATRIX_BYTES]) {
+  Display::copy(Display::buff, src);
+  Display::present();
+}
+
+// Один глитч-кадр перехода между кадрами from и to: каждая строка случайно
+// берется из уходящего кадра, из приходящего или заполняется случайными
+// байтами - получается рваная картинка, связанная с обоими кадрами.
+// esp_random() - аппаратный RNG ESP32 (радио WiFi активно), поэтому каждый
+// глитч-кадр отличается от предыдущего.
+static void renderGlitchFrame(const uint8_t (*from)[MATRIX_BYTES],
+                               const uint8_t (*to)[MATRIX_BYTES]) {
+  for (int i = 0; i < MATRIX_ROWS; i++) {
+    uint32_t dice = esp_random() % 3;
+    for (int j = 0; j < MATRIX_BYTES; j++) {
+      Display::buff[i][j] = (dice == 0) ? from[i][j]
+                          : (dice == 1) ? to[i][j]
+                          : (uint8_t)esp_random();
+    }
+  }
+  Display::present();
+}
+
 static void resetAnimation() {
   phaseStart = millis();
   phaseRepeats = 0;
-  mainPhase = 0;
-  mainShifts = 0;
+  mainPhase = MAIN_PH_CROSSES; // смена режима и сброс начинают с крестов
+  glitchFrame = 0;
   textTimer = millis();
   textCol = 0;
   textPos = 0;
-  Display::copy(Display::buff, zeros);
+  frameShown = false; // первый service() нарисует и покажет кадр
+  blinkOn = false;
+  Display::copy(Display::buff, zeros); // текст начинается с чистого экрана
 }
 
 // Сохранение состояния в NVS. Вызывается только для постоянных режимов.
@@ -139,30 +182,54 @@ void service() {
   switch (mode) {
     case MODE_MAIN: {
       uint32_t elapsed = millis() - phaseStart;
-      if (mainPhase == 0) { // кресты
-        if (elapsed >= animMs(MAIN_CROSSES_MS)) {
-          mainPhase = 1;
-          mainShifts = 0;
-          phaseStart = millis();
-        } else {
-          Display::copy(Display::buff, crosses);
-        }
-      } else if (mainPhase == 1) { // серия сдвигов
-        if (mainShifts >= MAIN_SHIFT_STEPS) {
-          mainPhase = 2;
-          phaseStart = millis();
-        } else if (elapsed >= animMs(MAIN_SHIFT_STEP_MS)) {
-          Display::shift();
-          mainShifts++;
-          phaseStart = millis();
-        }
-      } else { // круги
-        if (elapsed >= animMs(MAIN_CIRCLES_MS)) {
-          mainPhase = 0;
-          phaseStart = millis();
-        } else {
-          Display::copy(Display::buff, circles);
-        }
+      switch (mainPhase) {
+        case MAIN_PH_CROSSES: // основная фаза: статичный кадр, ждем таймера
+          if (!frameShown) {
+            frameShown = true;
+            showFrame(crosses);
+          }
+          if (elapsed >= animMs(MAIN_CROSSES_MS)) {
+            mainPhase = MAIN_PH_GLITCH_OUT;
+            glitchFrame = 0;
+            phaseStart = millis();
+          }
+          break;
+
+        case MAIN_PH_GLITCH_OUT: // рваный переход кресты -> нули
+          if (glitchFrame >= MAIN_GLITCH_FRAMES) {
+            mainPhase = MAIN_PH_ZEROS;
+            phaseStart = millis();
+            frameShown = false; // кадр нулей нарисует ветка ZEROS
+          } else if (elapsed >= animMs(MAIN_GLITCH_FRAME_MS)) {
+            glitchFrame++;
+            phaseStart = millis();
+            renderGlitchFrame(crosses, zeros);
+          }
+          break;
+
+        case MAIN_PH_ZEROS: // короткая фаза пустого экрана
+          if (!frameShown) {
+            frameShown = true;
+            showFrame(zeros);
+          }
+          if (elapsed >= animMs(MAIN_ZEROS_MS)) {
+            mainPhase = MAIN_PH_GLITCH_IN;
+            glitchFrame = 0;
+            phaseStart = millis();
+          }
+          break;
+
+        case MAIN_PH_GLITCH_IN: // рваный переход нули -> кресты
+          if (glitchFrame >= MAIN_GLITCH_FRAMES) {
+            mainPhase = MAIN_PH_CROSSES;
+            phaseStart = millis();
+            frameShown = false; // кадр крестов нарисует ветка CROSSES
+          } else if (elapsed >= animMs(MAIN_GLITCH_FRAME_MS)) {
+            glitchFrame++;
+            phaseStart = millis();
+            renderGlitchFrame(zeros, crosses);
+          }
+          break;
       }
       break;
     }
@@ -195,6 +262,7 @@ void service() {
           Display::buff[i][2] |= 0b00000001 & (let >> textCol);
         }
         textCol++;
+        Display::present(); // шаг строки сформирован: отдаем кадр на показ
       }
       break;
     }
@@ -213,7 +281,11 @@ void service() {
           return;
         }
       }
-      Display::copy(Display::buff, (elapsed < onMs) ? lines : zeros);
+      bool on = elapsed < onMs;
+      if (on != blinkOn) { // кадр меняется только при смене фазы мигания
+        blinkOn = on;
+        showFrame(on ? lines : zeros);
+      }
       break;
     }
 
@@ -222,7 +294,10 @@ void service() {
         finishAnimation();
         return;
       }
-      Display::copy(Display::buff, mig);
+      if (!frameShown) { // вспышка рисуется один раз при входе
+        frameShown = true;
+        showFrame(mig);
+      }
       break;
     }
 
@@ -237,7 +312,11 @@ void service() {
       }
       const uint8_t (*frame)[MATRIX_BYTES] =
           (mode == MODE_ALERT) ? alert : questions;
-      Display::copy(Display::buff, (elapsed < onMs) ? frame : zeros);
+      bool on = elapsed < onMs;
+      if (on != blinkOn) {
+        blinkOn = on;
+        showFrame(on ? frame : zeros);
+      }
       break;
     }
 
@@ -249,15 +328,29 @@ void service() {
         phaseStart += period;
         elapsed = 0;
       }
-      Display::copy(Display::buff, (elapsed < bigMs) ? hearts : heartsmini);
+      bool big = elapsed < bigMs;
+      if (big != blinkOn) {
+        blinkOn = big;
+        showFrame(big ? hearts : heartsmini);
+      }
       break;
     }
 
-    case MODE_GOAT: Display::copy(Display::buff, goat); break;
-    case MODE_FUCK: Display::copy(Display::buff, fuck); break;
-    case MODE_SPARES: Display::copy(Display::buff, spares); break;
-
-    case MODE_PIC: Display::copy(Display::buff, picTable[picIndex].frame); break;
+    case MODE_GOAT:
+    case MODE_FUCK:
+    case MODE_SPARES:
+    case MODE_PIC: {
+      if (!frameShown) { // статичный кадр рисуем один раз при входе в режим
+        frameShown = true;
+        const uint8_t (*frame)[MATRIX_BYTES] =
+            (mode == MODE_GOAT) ? goat
+          : (mode == MODE_FUCK) ? fuck
+          : (mode == MODE_SPARES) ? spares
+          : picTable[picIndex].frame;
+        showFrame(frame);
+      }
+      break;
+    }
 
     case MODE_LOWBATT: {
       uint32_t onMs = animMs(LOWBATT_ON_MS);
@@ -273,7 +366,11 @@ void service() {
           return;
         }
       }
-      Display::copy(Display::buff, (elapsed < onMs) ? lowbatt : zeros);
+      bool on = elapsed < onMs;
+      if (on != blinkOn) {
+        blinkOn = on;
+        showFrame(on ? lowbatt : zeros);
+      }
       break;
     }
 
