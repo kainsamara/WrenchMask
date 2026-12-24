@@ -87,8 +87,8 @@ button:active{background:#1E2C44}
 <section>
 <h2>Скорость анимации</h2>
 <div class="speedrow">
-<input type="range" id="speed" min="0.5" max="3" step="0.05" value="2" aria-label="Скорость анимации">
-<span id="speedval">x2.00</span>
+<input type="range" id="speed" aria-label="Скорость анимации">
+<span id="speedval"></span>
 </div>
 <div class="hint" id="speedhint"></div>
 </section>
@@ -108,7 +108,10 @@ button:active{background:#1E2C44}
 
 <script>
 "use strict";
-var LIM={maxlen:69,passmin:8,passmax:63,picmode:10,vlow:2.7,speed:2,speedmin:0.5,speedmax:3,speedstep:0.05},POLLMS=5000;
+// Дефолты скорости здесь - единственное статическое место на странице (A29):
+// до первого опроса /api/state это 0.5/0.25/2.0, дальше все из ответа.
+var LIM={maxlen:69,passmin:8,passmax:63,picmode:10,vlow:2.7,speed:0.5,speedmin:0.25,speedmax:2,speedstep:0.05},POLLMS=5000;
+var speedDrag=false,speedSendTimer=null;
 var MODES=[
 [0,"Главная","кресты и круги"],[1,"Строка","бегущий текст"],
 [2,"Мимими","мигание линий"],[3,"Миг","короткая вспышка"],
@@ -132,8 +135,9 @@ function buildModes(){
     g.appendChild(b);
   });
 }
-// Лимиты ввода из LIM: длины полей и тексты подсказок. Вызывается на старте
-// (дефолты) и из applyState после каждого опроса /api/state.
+// Лимиты ввода из LIM: длины полей, границы слайдера и подписи. Вызывается
+// на старте (дефолты) и из applyState после каждого опроса /api/state.
+// Пока ползунок в руке (speedDrag), опрос не дергает ни его, ни подпись (A35).
 function applyLimits(){
   $("phrase").maxLength=LIM.maxlen;
   $("pass").maxLength=LIM.passmax;
@@ -141,15 +145,12 @@ function applyLimits(){
   $("passhint").textContent="От "+LIM.passmin+" до "+LIM.passmax+" символов. После смены пароля переподключитесь к сети вручную.";
   var sp=$("speed");
   sp.min=LIM.speedmin;sp.max=LIM.speedmax;sp.step=LIM.speedstep;
+  if(!speedDrag){sp.value=LIM.speed;$("speedval").textContent="x"+Number(LIM.speed).toFixed(2)}
   $("speedhint").textContent="Множитель скорости всех анимаций, от x"+LIM.speedmin.toFixed(2)+" до x"+LIM.speedmax.toFixed(2)+". Сохраняется в памяти маски.";
 }
 function applyState(s){
   ["maxlen","passmin","passmax","picmode","vlow","speed","speedmin","speedmax","speedstep"].forEach(function(k){if(typeof s[k]==="number")LIM[k]=s[k]});
   applyLimits();
-  var sp=$("speed");
-  // слайдер не дергаем, пока пользователь его держит
-  if(document.activeElement!==sp)sp.value=LIM.speed;
-  $("speedval").textContent="x"+Number(LIM.speed).toFixed(2);
   var bs=document.querySelectorAll(".mbtn");
   bs.forEach(function(b){
     var on=+b.dataset.id===s.mode;
@@ -159,9 +160,11 @@ function applyState(s){
   $("picrow").hidden=s.mode!==LIM.picmode;
   $("picname").textContent=s.picname||"";
   $("ssid").textContent=s.ssid;
-  var v=s.vbat.toFixed(2)+" В";
+  // без датчика АКБ вольтаж не показываем: 0.00 В - ложь (A31)
+  var hasBatt=s.vbatok===1;
+  var v=hasBatt?s.vbat.toFixed(2)+" В":"Нет датчика";
   $("vbat").textContent=v;
-  $("vbat").classList.toggle("low",s.vbat>0&&s.vbat<LIM.vlow);
+  $("vbat").classList.toggle("low",hasBatt&&s.vbat>0&&s.vbat<LIM.vlow);
   $("vbat2").textContent=v;
 }
 function loadState(){
@@ -198,15 +201,24 @@ $("nextpic").addEventListener("click",function(){post("/api/mode",{id:LIM.picmod
 $("speed").addEventListener("input",function(){
   $("speedval").textContent="x"+parseFloat(this.value).toFixed(2);
 });
+// пока ползунок в руке, 5-секундный опрос не перетаскивает его обратно (A35)
+$("speed").addEventListener("pointerdown",function(){speedDrag=true});
+$("speed").addEventListener("touchstart",function(){speedDrag=true},{passive:true});
 $("speed").addEventListener("change",function(){
+  speedDrag=false;
   var sl=this;
-  post("/api/speed",{speed:sl.value}).then(function(r){
-    if(r.ok){
-      LIM.speed=r.speed;sl.value=r.speed;
-      $("speedval").textContent="x"+Number(r.speed).toFixed(2);
-      showMsg("Скорость x"+Number(r.speed).toFixed(2),true);
-    }else showMsg(r.error,false);
-  }).catch(function(){showMsg("Нет связи с маской",false)});
+  // дебаунс 500 мс: серии change от стрелок клавиатуры не штампуют POST (A36)
+  if(speedSendTimer)clearTimeout(speedSendTimer);
+  speedSendTimer=setTimeout(function(){
+    speedSendTimer=null;
+    post("/api/speed",{speed:sl.value}).then(function(r){
+      if(r.ok){
+        LIM.speed=r.speed;sl.value=r.speed;
+        $("speedval").textContent="x"+Number(r.speed).toFixed(2);
+        showMsg("Скорость x"+Number(r.speed).toFixed(2),true);
+      }else{showMsg(r.error,false);loadState()}
+    }).catch(function(){showMsg("Нет связи с маской",false);loadState()});
+  },500);
 });
 $("passform").addEventListener("submit",function(e){
   e.preventDefault();

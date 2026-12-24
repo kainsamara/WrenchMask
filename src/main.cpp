@@ -5,8 +5,6 @@
 #include "modes.h"
 #include "storage.h"
 #include "webui.h"
-#include <esp_ota_ops.h>
-#include <esp_log.h>
 #include <esp_system.h>
 
 // WrenchMask 2.0: LED-маска на ESP32-C3 SuperMini с веб-интерфейсом.
@@ -46,14 +44,15 @@ static void batteryService() {
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
-  // диагностика старта (A25): логи ESP-IDF в USB CDC, причина сброса,
-  // дата и время сборки прошивки из описания приложения
+  // диагностика старта (A25): логи ESP-IDF в USB CDC и причина сброса.
+  // Отдельный вызов esp_log_level_set не нужен: уровень INFO вырезан на
+  // компиляции ядра и вызов ничего не менял (A33).
   Serial.setDebugOutput(true);
-  esp_log_level_set("*", ESP_LOG_INFO);
   Serial.println("WrenchMask 2.0");
-  const esp_app_desc_t* app = esp_ota_get_app_description();
-  Serial.printf("BOOT rst=%d app=%s %s\n", (int)esp_reset_reason(),
-                app->date, app->time);
+  // дата сборки берется из макросов компилятора: описание приложения в OTADATA
+  // могло нести дату сборки ядра, а не этой прошивки (A34)
+  Serial.printf("BOOT rst=%d build=%s %s\n", (int)esp_reset_reason(),
+                __DATE__, __TIME__);
 
   Display::begin();
   Storage::begin();
@@ -69,6 +68,7 @@ void setup() {
   } else {
     Serial.println("VBAT: пин без ADC, контроль АКБ отключен");
   }
+  WebUi::setVbatOk(vbatAdcOk); // страница без датчика не покажет фейковый вольтаж
 
   WebUi::begin(Storage::getApPass());
 }

@@ -14,6 +14,7 @@ namespace WebUi {
 
 static WebServer server(WEB_PORT);
 static float batteryVoltage = 0.0;
+static bool vbatOk = true;      // есть ли канал ADC на пине АКБ (из main)
 static uint32_t apRestartAt = 0; // время отложенного перезапуска AP, 0 - не запланирован
 
 // Имена отслеживаемых событий WiFi для диагностики поднятия радио (A25).
@@ -34,6 +35,16 @@ static const char* wifiEventName(arduino_event_id_t e) {
 // Лог всех событий WiFi: по монитору видно, поднялось ли радио и стучатся ли
 // клиенты (проб-запросы ловятся как AP_PROBEREQRECVED).
 static void onWifiEvent(arduino_event_id_t event) {
+  // A37: проб-запросы сыпятся потоком и на каждый malloc-ится строка лога,
+  // поэтому это событие пишется не чаще раза в AP_PROBE_LOG_PERIOD_MS
+  static uint32_t lastProbeLog = 0;
+  if (event == ARDUINO_EVENT_WIFI_AP_PROBEREQRECVED &&
+      millis() - lastProbeLog < AP_PROBE_LOG_PERIOD_MS) {
+    return;
+  }
+  if (event == ARDUINO_EVENT_WIFI_AP_PROBEREQRECVED) {
+    lastProbeLog = millis();
+  }
   Serial.printf("[WiFi] событие: %s (%d)\n", wifiEventName(event), (int)event);
 }
 
@@ -147,6 +158,9 @@ static void handleState() {
   s += jsonEscape(Modes::getText());
   s += "\",\"vbat\":";
   s += String(batteryVoltage, VBAT_DECIMALS);
+  // работоспособность датчика АКБ: без него страница показывает "Нет датчика"
+  s += ",\"vbatok\":";
+  s += vbatOk ? "1" : "0";
   s += ",\"ssid\":\"";
   s += AP_SSID;
   // лимиты для страницы: единый источник значений вместо дублей в JS
@@ -277,7 +291,10 @@ static void handlePassword() {
 // округляется до ANIM_SPEED_STEP и пишется в NVS через Modes::setSpeed.
 static void handleSpeed() {
   if (!postAllowed()) return;
-  const char* c = server.arg("speed").c_str();
+  // аргумент живет в локальной String: c_str() от временной строки из
+  // server.arg("speed") указывал бы на уже освобожденный буфер (A28)
+  String speedArg = server.arg("speed");
+  const char* c = speedArg.c_str();
   char* end = nullptr;
   float v = strtof(c, &end);
   if (end == c || (end != nullptr && *end != '\0') || !isfinite(v)) {
@@ -314,6 +331,23 @@ static void sendPage() {
   server.sendContent(""); // признак конца chunked-ответа
 }
 
+// Применение пониженной TX-мощности против просадок питания при старте
+// радио (A30): WiFiGenericClass::setTxPower без AP_STARTED_BIT молча
+// возвращает false, поэтому сначала ждем событие старта и применяем
+// мощность только при установленном бите. Вызывается и повторно после
+// перезапуска AP со смененным паролем.
+static void applyTxPower() {
+  if (!WiFi.waitStatusBits(AP_STARTED_BIT, AP_START_WAIT_MS)) {
+    Serial.print("AP: событие старта не пришло за ");
+    Serial.print(AP_START_WAIT_MS);
+    Serial.println(" мс, мощность TX не применялась");
+    return;
+  }
+  bool txOk = WiFi.setTxPower((wifi_power_t)WIFI_TX_POWER);
+  Serial.printf("AP: setTxPower(%d qdBm)=%d, фактическая %.1f dBm\n",
+                WIFI_TX_POWER, txOk ? 1 : 0, (double)WiFi.getTxPower());
+}
+
 void begin(const String& apPass) {
   // обработчик регистрируется до WiFi.mode: в лог попадут и WIFI_READY,
   // и события поднятия AP (A25)
@@ -323,17 +357,13 @@ void begin(const String& apPass) {
   bool apOk = WiFi.softAP(AP_SSID, apPass.c_str());
   // пароль не печатается: только его длина
   Serial.printf("AP: softAP=%d ssid=%s ch=%d mac=%s passlen=%u\n",
-                apOk ? 1 : 0, AP_SSID, WiFi.channel(),
+                apOk ? 1 : 0, AP_SSID, (int)WiFi.channel(),
                 WiFi.softAPmacAddress().c_str(), (unsigned)apPass.length());
   if (apOk) {
-    // пониженная мощность TX против просадок питания при старте радио
-    bool txOk = WiFi.setTxPower((wifi_power_t)WIFI_TX_POWER);
-    Serial.printf("AP: setTxPower(%d qdBm)=%d\n", WIFI_TX_POWER, txOk ? 1 : 0);
+    // TX-мощность - только после подтверждения старта AP (A30)
+    applyTxPower();
   } else {
     Serial.println("AP: не удалось запустить точку доступа");
-  }
-  if (!WiFi.waitStatusBits(AP_STARTED_BIT, AP_START_WAIT_MS)) {
-    Serial.println("AP: событие старта не пришло за 1500 мс");
   }
   Serial.print("AP: ");
   Serial.print(AP_SSID);
@@ -365,6 +395,8 @@ void handleClient() {
     String pass = Storage::getApPass(); // пароль не печатается в Serial
     if (!WiFi.softAP(AP_SSID, pass.c_str())) {
       Serial.println("AP: не удалось применить новый пароль");
+    } else {
+      applyTxPower(); // после перезапуска AP мощность применяется заново (A30)
     }
   }
   // периодический статус AP в Serial (A25): живой контроль из монитора
@@ -380,6 +412,12 @@ void handleClient() {
 
 void setBatteryVoltage(float v) {
   batteryVoltage = v;
+}
+
+// Флаг работоспособности ADC на пине АКБ, выставляется из main при старте:
+// без него /api/state отдавал бы бессмысленные 0.00 В (A31).
+void setVbatOk(bool ok) {
+  vbatOk = ok;
 }
 
 } // namespace WebUi

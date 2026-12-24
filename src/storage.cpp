@@ -5,7 +5,8 @@
 namespace Storage {
 
 static Preferences prefs;
-static int16_t savedMode = -1; // режим, последний раз записанный или прочитанный из NVS
+static int16_t savedMode = -1;   // режим, последний раз записанный или прочитанный из NVS
+static float savedSpeed = NAN;   // множитель скорости, записанный или прочитанный из NVS
 
 // Лог неудачной записи в NVS: имя ключа без секретных значений.
 static void logPutFail(const char* key) {
@@ -54,13 +55,21 @@ uint8_t getPic() {
 float getSpeed() {
   float s = prefs.getFloat(NVS_KEY_ASPEED, ANIM_SPEED_DEFAULT);
   if (!isfinite(s) || s < ANIM_SPEED_MIN || s > ANIM_SPEED_MAX) {
-    return ANIM_SPEED_DEFAULT;
+    s = ANIM_SPEED_DEFAULT;
   }
+  savedSpeed = s; // кэш соответствует тому, что лежит в NVS
   return s;
 }
 
+// Скорость пишется только при изменении (A36): меньше износа флеш и записей
+// в NVS, серии одинаковых значений от ползунка не штампуют страницу памяти.
 void setSpeed(float speed) {
-  if (prefs.putFloat(NVS_KEY_ASPEED, speed) == 0) logPutFail(NVS_KEY_ASPEED);
+  if (speed == savedSpeed) return;
+  if (prefs.putFloat(NVS_KEY_ASPEED, speed) == 0) {
+    logPutFail(NVS_KEY_ASPEED);
+    return;
+  }
+  savedSpeed = speed;
 }
 
 // Режим пишется только при изменении: меньше износа флеш и записей в NVS.

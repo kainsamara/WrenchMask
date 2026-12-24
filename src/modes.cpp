@@ -349,13 +349,17 @@ void setText(const String& newText) {
   Storage::setText(text);
 }
 
-// Смена множителя скорости: клампим и пишем в NVS.
+// Смена множителя скорости: клампим и пишем в NVS. При фактическом
+// изменении сбрасываем фазы анимации: старый elapsed против нового периода
+// давал бы скачок кадров при смене скорости на лету (A39).
 void setSpeed(float s) {
   if (!isfinite(s)) return;
   if (s < ANIM_SPEED_MIN) s = ANIM_SPEED_MIN;
   if (s > ANIM_SPEED_MAX) s = ANIM_SPEED_MAX;
+  if (s == speedMul) return; // без изменения скорость и фазы не трогаем
   speedMul = s;
   Storage::setSpeed(s);
+  resetAnimation();
 }
 
 float getSpeed() {
