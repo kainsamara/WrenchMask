@@ -50,6 +50,19 @@ uint8_t getPic() {
   return prefs.getUChar(NVS_KEY_PIC, 0);
 }
 
+// Множитель скорости анимаций. Испорченное значение заменяется дефолтом.
+float getSpeed() {
+  float s = prefs.getFloat(NVS_KEY_ASPEED, ANIM_SPEED_DEFAULT);
+  if (!isfinite(s) || s < ANIM_SPEED_MIN || s > ANIM_SPEED_MAX) {
+    return ANIM_SPEED_DEFAULT;
+  }
+  return s;
+}
+
+void setSpeed(float speed) {
+  if (prefs.putFloat(NVS_KEY_ASPEED, speed) == 0) logPutFail(NVS_KEY_ASPEED);
+}
+
 // Режим пишется только при изменении: меньше износа флеш и записей в NVS.
 void setMode(uint8_t mode) {
   if ((int16_t)mode == savedMode) return;

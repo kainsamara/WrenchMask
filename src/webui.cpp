@@ -5,6 +5,8 @@
 #include "config.h"
 #include "modes.h"
 #include "storage.h"
+#include <math.h>
+#include <stdlib.h>
 
 // Точка доступа и API. JSON собирается вручную конкатенацией строк.
 
@@ -13,6 +15,27 @@ namespace WebUi {
 static WebServer server(WEB_PORT);
 static float batteryVoltage = 0.0;
 static uint32_t apRestartAt = 0; // время отложенного перезапуска AP, 0 - не запланирован
+
+// Имена отслеживаемых событий WiFi для диагностики поднятия радио (A25).
+static const char* wifiEventName(arduino_event_id_t e) {
+  switch (e) {
+    case ARDUINO_EVENT_WIFI_READY: return "WIFI_READY";
+    case ARDUINO_EVENT_WIFI_AP_START: return "AP_START";
+    case ARDUINO_EVENT_WIFI_AP_STOP: return "AP_STOP";
+    case ARDUINO_EVENT_WIFI_AP_STACONNECTED: return "AP_STACONNECTED";
+    case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED: return "AP_STADISCONNECTED";
+    case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED: return "AP_STAIPASSIGNED";
+    case ARDUINO_EVENT_WIFI_AP_PROBEREQRECVED: return "AP_PROBEREQRECVED";
+    case ARDUINO_EVENT_WIFI_AP_GOT_IP6: return "AP_GOT_IP6";
+    default: return "OTHER";
+  }
+}
+
+// Лог всех событий WiFi: по монитору видно, поднялось ли радио и стучатся ли
+// клиенты (проб-запросы ловятся как AP_PROBEREQRECVED).
+static void onWifiEvent(arduino_event_id_t event) {
+  Serial.printf("[WiFi] событие: %s (%d)\n", wifiEventName(event), (int)event);
+}
 
 // Экранирование символов для вставки строки в JSON.
 static String jsonEscape(const String& s) {
@@ -139,6 +162,14 @@ static void handleState() {
   s += String(MODE_PIC);
   s += ",\"vlow\":";
   s += String(VBAT_LOW_V, 1);
+  s += ",\"speed\":";
+  s += String(Modes::getSpeed(), 2);
+  s += ",\"speedmin\":";
+  s += String(ANIM_SPEED_MIN, 2);
+  s += ",\"speedmax\":";
+  s += String(ANIM_SPEED_MAX, 2);
+  s += ",\"speedstep\":";
+  s += String(ANIM_SPEED_STEP, 2);
   s += "}";
   server.send(200, "application/json", s);
 }
@@ -242,6 +273,33 @@ static void handlePassword() {
   sendOk(true);
 }
 
+// Установка множителя скорости анимаций: число в допустимом диапазоне,
+// округляется до ANIM_SPEED_STEP и пишется в NVS через Modes::setSpeed.
+static void handleSpeed() {
+  if (!postAllowed()) return;
+  const char* c = server.arg("speed").c_str();
+  char* end = nullptr;
+  float v = strtof(c, &end);
+  if (end == c || (end != nullptr && *end != '\0') || !isfinite(v)) {
+    sendOk(false, "Скорость должна быть числом");
+    return;
+  }
+  if (v < ANIM_SPEED_MIN || v > ANIM_SPEED_MAX) {
+    String e = "Скорость от ";
+    e += String(ANIM_SPEED_MIN, 2);
+    e += " до ";
+    e += String(ANIM_SPEED_MAX, 2);
+    sendOk(false, e.c_str());
+    return;
+  }
+  v = roundf(v / ANIM_SPEED_STEP) * ANIM_SPEED_STEP;
+  Modes::setSpeed(v);
+  String s = "{\"ok\":true,\"speed\":";
+  s += String(Modes::getSpeed(), 2);
+  s += "}";
+  server.send(200, "application/json", s);
+}
+
 // Страница отдается чанками: полная копия PAGE в оперативке не создается.
 static void sendPage() {
   const size_t total = sizeof(PAGE) - 1; // без завершающего нуля
@@ -257,9 +315,25 @@ static void sendPage() {
 }
 
 void begin(const String& apPass) {
-  WiFi.mode(WIFI_AP);
-  if (!WiFi.softAP(AP_SSID, apPass.c_str())) {
+  // обработчик регистрируется до WiFi.mode: в лог попадут и WIFI_READY,
+  // и события поднятия AP (A25)
+  WiFi.onEvent(onWifiEvent);
+  bool modeOk = WiFi.mode(WIFI_AP);
+  Serial.printf("AP: WiFi.mode(WIFI_AP)=%d\n", modeOk);
+  bool apOk = WiFi.softAP(AP_SSID, apPass.c_str());
+  // пароль не печатается: только его длина
+  Serial.printf("AP: softAP=%d ssid=%s ch=%d mac=%s passlen=%u\n",
+                apOk ? 1 : 0, AP_SSID, WiFi.channel(),
+                WiFi.softAPmacAddress().c_str(), (unsigned)apPass.length());
+  if (apOk) {
+    // пониженная мощность TX против просадок питания при старте радио
+    bool txOk = WiFi.setTxPower((wifi_power_t)WIFI_TX_POWER);
+    Serial.printf("AP: setTxPower(%d qdBm)=%d\n", WIFI_TX_POWER, txOk ? 1 : 0);
+  } else {
     Serial.println("AP: не удалось запустить точку доступа");
+  }
+  if (!WiFi.waitStatusBits(AP_STARTED_BIT, AP_START_WAIT_MS)) {
+    Serial.println("AP: событие старта не пришло за 1500 мс");
   }
   Serial.print("AP: ");
   Serial.print(AP_SSID);
@@ -277,6 +351,7 @@ void begin(const String& apPass) {
   server.on("/api/text", HTTP_POST, handleText);
   server.on("/api/history", HTTP_GET, handleHistory);
   server.on("/api/password", HTTP_POST, handlePassword);
+  server.on("/api/speed", HTTP_POST, handleSpeed);
   server.onNotFound([]() {
     server.send(404, "application/json", "{\"ok\":false,\"error\":\"Не найдено\"}");
   });
@@ -291,6 +366,14 @@ void handleClient() {
     if (!WiFi.softAP(AP_SSID, pass.c_str())) {
       Serial.println("AP: не удалось применить новый пароль");
     }
+  }
+  // периодический статус AP в Serial (A25): живой контроль из монитора
+  static uint32_t statusTimer = 0;
+  if (millis() - statusTimer >= AP_STATUS_PERIOD_MS) {
+    statusTimer = millis();
+    Serial.printf("AP: mode=%d ip=%s clients=%d\n", (int)WiFi.getMode(),
+                  WiFi.softAPIP().toString().c_str(),
+                  (int)WiFi.softAPgetStationNum());
   }
   server.handleClient();
 }

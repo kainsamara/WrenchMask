@@ -9,16 +9,16 @@
 #define UTF8_CYR_LEAD_2 209    // старший байт UTF-8 кириллицы (D1)
 
 // ===== Пины =====
-#define PIN_MATRIX_DATA 5   // данные сдвиговых регистров матрицы
-#define PIN_MATRIX_SH   6   // тактирование сдвига (SH)
-#define PIN_MATRIX_ST   7   // защелка (ST)
-#define PIN_KEYS_DRIVE  10  // драйв-пин резистивной матрицы кнопок
-#define PIN_KEYS_SENSE_1 0  // сенсор 1 (в 1.6 это пин 11) - кнопка 2
-#define PIN_KEYS_SENSE_2 1  // сенсор 2 (в 1.6 это пин 9)  - кнопка 1
-#define PIN_KEYS_SENSE_3 2  // сенсор 3 (в 1.6 это пин 7)  - кнопка 4
-#define PIN_KEYS_SENSE_4 3  // сенсор 4 (в 1.6 это пин 8)  - кнопка 3
-#define PIN_KEYS_SENSE_5 8  // сенсор 5 (в 1.6 это пин 6)  - кнопка 5
-#define PIN_VBAT 4          // средняя точка делителя напряжения АКБ (ADC1)
+#define PIN_MATRIX_DATA 4   // данные сдвиговых регистров матрицы (в 1.6 это пин 2)
+#define PIN_MATRIX_SH   3   // тактирование сдвига (SH) (в 1.6 это пин 4)
+#define PIN_MATRIX_ST   2   // защелка (ST) (в 1.6 это пин 3)
+#define PIN_KEYS_DRIVE  9   // драйв-пин резистивной матрицы кнопок (в 1.6 это пин 10)
+#define PIN_KEYS_SENSE_1 10 // сенсор 1 (в 1.6 это пин 11) - кнопка 2
+#define PIN_KEYS_SENSE_2 8  // сенсор 2 (в 1.6 это пин 9)  - кнопка 1
+#define PIN_KEYS_SENSE_3 6  // сенсор 3 (в 1.6 это пин 7)  - кнопка 4
+#define PIN_KEYS_SENSE_4 7  // сенсор 4 (в 1.6 это пин 8)  - кнопка 3
+#define PIN_KEYS_SENSE_5 5  // сенсор 5 (в 1.6 это пин 6)  - кнопка 5
+#define PIN_VBAT 20         // средняя точка делителя напряжения АКБ; ADC только на GPIO0-4
 
 // ===== Матрица и шрифт =====
 #define MATRIX_ROWS 10       // строк матрицы
@@ -44,6 +44,12 @@
 #define HTTP_MAX_BODY 512           // лимит тела POST-запроса, байт
 #define HTTP_PAGE_CHUNK 1024        // размер чанка отдачи страницы, байт
 #define AP_RESTART_DELAY_MS 750     // задержка перезапуска AP после смены пароля, мс
+// Мощность передатчика WiFi в четвертях dBm: 40 = 10 dBm (понижена со
+// стандартных 44 = 11 dBm против просадок питания при старте радио).
+// Соседние ступени: 44 = 11 dBm, 34 = 8.5 dBm.
+#define WIFI_TX_POWER 40
+#define AP_START_WAIT_MS 1500   // ожидание события старта AP после softAP, мс
+#define AP_STATUS_PERIOD_MS 5000 // период печати состояния AP в Serial из loop, мс
 
 // ===== Текст бегущей строки =====
 #define TEXT_BUFFER_SIZE 70          // размер буфера фразы в байтах (как в 1.6)
@@ -68,6 +74,14 @@
 #define LOWBATT_OFF_MS 600     // пауза между вспышками батареи
 #define LOWBATT_REPEATS 4      // число миганий при разряде (как в 1.6)
 
+// ===== Скорость анимаций =====
+// Глобальный множитель скорости всех анимаций (период = база / множитель).
+// Управляется ползунком в вебе, хранится в NVS.
+#define ANIM_SPEED_DEFAULT 2.0 // множитель по умолчанию: x2.00
+#define ANIM_SPEED_MIN 0.5     // нижний предел ползунка
+#define ANIM_SPEED_MAX 3.0     // верхний предел ползунка
+#define ANIM_SPEED_STEP 0.05   // шаг ползунка и округление при записи
+
 // ===== Батарея =====
 #define VBAT_ADC_BITS 12       // разрядность ADC
 #define VBAT_ADC_MAX 4095.0    // максимум 12-битного ADC
@@ -90,4 +104,5 @@
 #define NVS_KEY_MODE "mode"        // текущий режим
 #define NVS_KEY_PIC "pic"          // индекс текущей картинки
 #define NVS_KEY_HISTORY "history"  // история фраз через \n
+#define NVS_KEY_ASPEED "aspeed"    // множитель скорости анимаций
 #define HISTORY_MAX 10             // максимум фраз в истории

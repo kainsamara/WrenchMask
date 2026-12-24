@@ -75,6 +75,7 @@ static uint8_t mode = MODE_MAIN;     // текущий режим
 static uint8_t baseMode = MODE_MAIN; // постоянный режим: возврат после временных анимаций
 static uint8_t picIndex = 0;         // индекс картинки в таблице
 static char text[TEXT_BUFFER_SIZE];  // фраза бегущей строки
+static float speedMul = ANIM_SPEED_DEFAULT; // множитель скорости всех анимаций
 
 static uint32_t phaseStart = 0;   // millis() старта текущей фазы анимации
 static uint8_t phaseRepeats = 0;  // счетчик повторов временных анимаций
@@ -89,6 +90,13 @@ static uint16_t textPos = 0;      // позиция символа во фраз
 // (возврат временного режима в самого себя) исключено.
 static bool isTemporaryMode(uint8_t m) {
   return m == MODE_MIMIMI || m == MODE_MIMIMIG || m == MODE_LOWBATT;
+}
+
+// Приведение базового тайминга к текущей скорости: множитель > 1 ускоряет
+// анимацию (период делится), < 1 замедляет. Менее 1 мс не отдаем.
+static uint32_t animMs(uint32_t base) {
+  float ms = base / speedMul;
+  return (ms < 1.0f) ? 1 : (uint32_t)(ms + 0.5f);
 }
 
 static void resetAnimation() {
@@ -123,6 +131,7 @@ void begin() {
   // временной или некорректный режим не восстанавливаем
   if (mode >= MODE_COUNT || isTemporaryMode(mode)) mode = MODE_MAIN;
   baseMode = mode;
+  speedMul = Storage::getSpeed();
   resetAnimation();
 }
 
@@ -131,7 +140,7 @@ void service() {
     case MODE_MAIN: {
       uint32_t elapsed = millis() - phaseStart;
       if (mainPhase == 0) { // кресты
-        if (elapsed >= MAIN_CROSSES_MS) {
+        if (elapsed >= animMs(MAIN_CROSSES_MS)) {
           mainPhase = 1;
           mainShifts = 0;
           phaseStart = millis();
@@ -142,13 +151,13 @@ void service() {
         if (mainShifts >= MAIN_SHIFT_STEPS) {
           mainPhase = 2;
           phaseStart = millis();
-        } else if (elapsed >= MAIN_SHIFT_STEP_MS) {
+        } else if (elapsed >= animMs(MAIN_SHIFT_STEP_MS)) {
           Display::shift();
           mainShifts++;
           phaseStart = millis();
         }
       } else { // круги
-        if (elapsed >= MAIN_CIRCLES_MS) {
+        if (elapsed >= animMs(MAIN_CIRCLES_MS)) {
           mainPhase = 0;
           phaseStart = millis();
         } else {
@@ -172,7 +181,7 @@ void service() {
         }
         textCol = 0;
       }
-      if (millis() - textTimer >= TEXT_STEP_MS) {
+      if (millis() - textTimer >= animMs(TEXT_STEP_MS)) {
         textTimer = millis();
         // пропуск старшего байта кириллицы UTF-8 (ценой буквы ё, как в 1.6)
         if ((uint8_t)text[textPos] == UTF8_CYR_LEAD_1 ||
@@ -191,7 +200,8 @@ void service() {
     }
 
     case MODE_MIMIMI: {
-      uint32_t period = MIMIMI_ON_MS + MIMIMI_OFF_MS;
+      uint32_t onMs = animMs(MIMIMI_ON_MS);
+      uint32_t period = onMs + animMs(MIMIMI_OFF_MS);
       uint32_t elapsed = millis() - phaseStart;
       if (elapsed >= period) {
         phaseStart += period;
@@ -203,12 +213,12 @@ void service() {
           return;
         }
       }
-      Display::copy(Display::buff, (elapsed < MIMIMI_ON_MS) ? lines : zeros);
+      Display::copy(Display::buff, (elapsed < onMs) ? lines : zeros);
       break;
     }
 
     case MODE_MIMIMIG: {
-      if (millis() - phaseStart >= MIMIMIG_MS) {
+      if (millis() - phaseStart >= animMs(MIMIMIG_MS)) {
         finishAnimation();
         return;
       }
@@ -218,7 +228,8 @@ void service() {
 
     case MODE_ALERT:
     case MODE_QUESTION: {
-      uint32_t period = BLINK_ON_MS + BLINK_OFF_MS;
+      uint32_t onMs = animMs(BLINK_ON_MS);
+      uint32_t period = onMs + animMs(BLINK_OFF_MS);
       uint32_t elapsed = millis() - phaseStart;
       if (elapsed >= period) {
         phaseStart += period;
@@ -226,18 +237,19 @@ void service() {
       }
       const uint8_t (*frame)[MATRIX_BYTES] =
           (mode == MODE_ALERT) ? alert : questions;
-      Display::copy(Display::buff, (elapsed < BLINK_ON_MS) ? frame : zeros);
+      Display::copy(Display::buff, (elapsed < onMs) ? frame : zeros);
       break;
     }
 
     case MODE_HEARTS: {
-      uint32_t period = HEARTS_BIG_MS + HEARTS_MINI_MS;
+      uint32_t bigMs = animMs(HEARTS_BIG_MS);
+      uint32_t period = bigMs + animMs(HEARTS_MINI_MS);
       uint32_t elapsed = millis() - phaseStart;
       if (elapsed >= period) {
         phaseStart += period;
         elapsed = 0;
       }
-      Display::copy(Display::buff, (elapsed < HEARTS_BIG_MS) ? hearts : heartsmini);
+      Display::copy(Display::buff, (elapsed < bigMs) ? hearts : heartsmini);
       break;
     }
 
@@ -248,7 +260,8 @@ void service() {
     case MODE_PIC: Display::copy(Display::buff, picTable[picIndex].frame); break;
 
     case MODE_LOWBATT: {
-      uint32_t period = LOWBATT_ON_MS + LOWBATT_OFF_MS;
+      uint32_t onMs = animMs(LOWBATT_ON_MS);
+      uint32_t period = onMs + animMs(LOWBATT_OFF_MS);
       uint32_t elapsed = millis() - phaseStart;
       if (elapsed >= period) {
         phaseStart += period;
@@ -260,7 +273,7 @@ void service() {
           return;
         }
       }
-      Display::copy(Display::buff, (elapsed < LOWBATT_ON_MS) ? lowbatt : zeros);
+      Display::copy(Display::buff, (elapsed < onMs) ? lowbatt : zeros);
       break;
     }
 
@@ -334,6 +347,19 @@ void setText(const String& newText) {
   text[TEXT_BUFFER_SIZE - 1] = 0;
   if (text[0] == 0) strcpy(text, TEXT_DEFAULT); // пустой буфер недопустим: getFont ушел бы за массив
   Storage::setText(text);
+}
+
+// Смена множителя скорости: клампим и пишем в NVS.
+void setSpeed(float s) {
+  if (!isfinite(s)) return;
+  if (s < ANIM_SPEED_MIN) s = ANIM_SPEED_MIN;
+  if (s > ANIM_SPEED_MAX) s = ANIM_SPEED_MAX;
+  speedMul = s;
+  Storage::setSpeed(s);
+}
+
+float getSpeed() {
+  return speedMul;
 }
 
 const char* getText() {

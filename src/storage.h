@@ -14,6 +14,8 @@ uint8_t getMode();                  // сохраненный режим
 uint8_t getPic();                   // сохраненный индекс картинки
 void setMode(uint8_t mode);         // сохранить режим
 void setPic(uint8_t pic);           // сохранить индекс картинки
+float getSpeed();                  // множитель скорости анимаций (или дефолт)
+void setSpeed(float speed);        // сохранить множитель скорости анимаций
 String getHistory();                // история фраз, строки через \n, свежие сверху
 void pushHistory(const String& text); // новая фраза сверху, дубликат поднимается
 

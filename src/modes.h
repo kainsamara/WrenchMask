@@ -36,6 +36,8 @@ void nextMode();            // листание вперед: режим кар�
 void prevMode();            // листание назад (длинное нажатие 4)
 void setText(const String& text); // новая фраза бегущей строки с сохранением в NVS
 const char* getText();
+void setSpeed(float speed);  // множитель скорости анимаций с сохранением в NVS
+float getSpeed();
 void triggerLowBatt();      // запуск предупреждения о разряде из модуля батареи
 void onKeyShort(uint8_t keyNum); // короткое нажатие кнопки 1-5
 void onKeyLong(uint8_t keyNum);  // длинное нажатие кнопки 1-5

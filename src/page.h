@@ -44,6 +44,9 @@ button:active{background:#1E2C44}
 #hist .empty{color:var(--muted);font-size:.9rem;padding:4px 0}
 .setrow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;color:var(--muted)}
 .setrow b{color:var(--fg);font-weight:600}
+.speedrow{display:flex;align-items:center;gap:12px;margin-top:4px}
+#speed{flex:1;min-height:48px;accent-color:var(--ac);background:transparent}
+#speedval{min-width:70px;text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
 .hint{color:var(--muted);font-size:.8rem;margin-top:8px}
 #msg{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;max-width:92%;background:#223049;border:1px solid var(--bd);border-radius:10px;padding:10px 16px;display:none;font-size:.9rem;z-index:5}
 #msg.ok{border-color:var(--ac);color:var(--ac)}
@@ -82,6 +85,15 @@ button:active{background:#1E2C44}
 </section>
 
 <section>
+<h2>Скорость анимации</h2>
+<div class="speedrow">
+<input type="range" id="speed" min="0.5" max="3" step="0.05" value="2" aria-label="Скорость анимации">
+<span id="speedval">x2.00</span>
+</div>
+<div class="hint" id="speedhint"></div>
+</section>
+
+<section>
 <h2>Настройки</h2>
 <div class="setrow"><span>Сеть</span><b id="ssid"></b></div>
 <div class="setrow"><span>Напряжение АКБ</span><b id="vbat2"></b></div>
@@ -96,7 +108,7 @@ button:active{background:#1E2C44}
 
 <script>
 "use strict";
-var LIM={maxlen:69,passmin:8,passmax:63,picmode:10,vlow:2.7},POLLMS=5000;
+var LIM={maxlen:69,passmin:8,passmax:63,picmode:10,vlow:2.7,speed:2,speedmin:0.5,speedmax:3,speedstep:0.05},POLLMS=5000;
 var MODES=[
 [0,"Главная","кресты и круги"],[1,"Строка","бегущий текст"],
 [2,"Мимими","мигание линий"],[3,"Миг","короткая вспышка"],
@@ -127,10 +139,17 @@ function applyLimits(){
   $("pass").maxLength=LIM.passmax;
   $("texthint").textContent="Кириллица и латиница, до "+LIM.maxlen+" байт. Фраза сохранится в списке ниже.";
   $("passhint").textContent="От "+LIM.passmin+" до "+LIM.passmax+" символов. После смены пароля переподключитесь к сети вручную.";
+  var sp=$("speed");
+  sp.min=LIM.speedmin;sp.max=LIM.speedmax;sp.step=LIM.speedstep;
+  $("speedhint").textContent="Множитель скорости всех анимаций, от x"+LIM.speedmin.toFixed(2)+" до x"+LIM.speedmax.toFixed(2)+". Сохраняется в памяти маски.";
 }
 function applyState(s){
-  ["maxlen","passmin","passmax","picmode","vlow"].forEach(function(k){if(typeof s[k]==="number")LIM[k]=s[k]});
+  ["maxlen","passmin","passmax","picmode","vlow","speed","speedmin","speedmax","speedstep"].forEach(function(k){if(typeof s[k]==="number")LIM[k]=s[k]});
   applyLimits();
+  var sp=$("speed");
+  // слайдер не дергаем, пока пользователь его держит
+  if(document.activeElement!==sp)sp.value=LIM.speed;
+  $("speedval").textContent="x"+Number(LIM.speed).toFixed(2);
   var bs=document.querySelectorAll(".mbtn");
   bs.forEach(function(b){
     var on=+b.dataset.id===s.mode;
@@ -175,6 +194,20 @@ $("textform").addEventListener("submit",function(e){
 });
 $("prevpic").addEventListener("click",function(){post("/api/mode",{id:LIM.picmode,pic:"prev"}).then(loadState)});
 $("nextpic").addEventListener("click",function(){post("/api/mode",{id:LIM.picmode,pic:"next"}).then(loadState)});
+// подпись летит на каждый input, отправка - только на change (отпускание)
+$("speed").addEventListener("input",function(){
+  $("speedval").textContent="x"+parseFloat(this.value).toFixed(2);
+});
+$("speed").addEventListener("change",function(){
+  var sl=this;
+  post("/api/speed",{speed:sl.value}).then(function(r){
+    if(r.ok){
+      LIM.speed=r.speed;sl.value=r.speed;
+      $("speedval").textContent="x"+Number(r.speed).toFixed(2);
+      showMsg("Скорость x"+Number(r.speed).toFixed(2),true);
+    }else showMsg(r.error,false);
+  }).catch(function(){showMsg("Нет связи с маской",false)});
+});
 $("passform").addEventListener("submit",function(e){
   e.preventDefault();
   var p=$("pass").value;
