@@ -157,12 +157,13 @@ static void handleMode() {
   }
   if (id == MODE_PIC) {
     String pic = server.arg("pic");
-    if (pic == "next" || pic == "prev") {
-      // сначала вход в режим картинки с текущим индексом: листание должно
-      // показывать кадр и сохраняться в NVS даже при постороннем режиме (A18)
+    // пустой pic (кнопка "Картинка" шлет только id), next и prev: сначала
+    // вход в режим картинки с текущим индексом - кадр показывается, режим
+    // и индекс сохраняются в NVS даже при постороннем режиме (A18, A21)
+    if (pic.length() == 0 || pic == "next" || pic == "prev") {
       Modes::setPic(Modes::getPic());
       if (pic == "next") Modes::nextPic();
-      else Modes::prevPic();
+      else if (pic == "prev") Modes::prevPic();
     } else {
       if (!isDigits(pic)) {
         sendOk(false, "Некорректный индекс картинки");
