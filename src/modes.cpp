@@ -133,19 +133,31 @@ static void showFrame(const uint8_t (*src)[MATRIX_BYTES]) {
 // побитовым OR наложены случайные горизонтальные линии. Кадр генерируется
 // ОДИН раз при входе в фазу полос и висит всю MAIN_STRIPES_MS без
 // перегенерации (уточнение пользователя: линии одним кадром).
-// Каждая линия занимает одну строку (толщина в один светодиод), длина
-// случайная в [MAIN_STRIPE_MIN_LEN, MAIN_STRIPE_MAX_LEN], стартовая колонка
-// выбирается так, чтобы линия целиком влезала в экран. Линии в одной строке
-// могут перекрываться - OR сводит их в одну длинную. Кресты/нули под линиями
-// продолжают гореть. esp_random() - аппаратный RNG ESP32, набор линий
-// каждый цикл свой.
+// Каждая линия занимает одну уникальную строку (толщина в один светодиод):
+// строки выбираются БЕЗ возвращения, поэтому две линии не могут оказаться
+// в одной строке и слиться OR-ом в отрезок длиннее MAIN_STRIPE_MAX_LEN (A62).
+// Длина случайная в [MAIN_STRIPE_MIN_LEN, MAIN_STRIPE_MAX_LEN], стартовая
+// колонка выбирается так, чтобы линия целиком влезала в экран.
+// Кресты/нули под линиями продолжают гореть. esp_random() - аппаратный RNG
+// ESP32, набор линий каждый цикл свой.
 static void renderStripesFrame(const uint8_t (*base)[MATRIX_BYTES]) {
   const int cols = MATRIX_BYTES * 8; // 24 колонки
   Display::copy(Display::buff, base);
   const uint8_t lines = MAIN_STRIPE_MIN_LINES +
       esp_random() % (MAIN_STRIPE_MAX_LINES - MAIN_STRIPE_MIN_LINES + 1);
+  // Пул строк 0..MATRIX_ROWS-1, перемешанный Fisher-Yates: первые lines
+  // элементов дают каждой линии собственную строку. Корректность гарантирует
+  // static_assert в config.h: MAIN_STRIPE_MAX_LINES <= MATRIX_ROWS.
+  uint8_t rows[MATRIX_ROWS];
+  for (uint8_t i = 0; i < MATRIX_ROWS; i++) rows[i] = i;
+  for (uint8_t i = MATRIX_ROWS - 1; i > 0; i--) {
+    const uint8_t j = esp_random() % (i + 1);
+    const uint8_t tmp = rows[i];
+    rows[i] = rows[j];
+    rows[j] = tmp;
+  }
   for (uint8_t l = 0; l < lines; l++) {
-    const int row = esp_random() % MATRIX_ROWS;
+    const int row = rows[l]; // строка уникальна: слияние линий невозможно
     const int len = MAIN_STRIPE_MIN_LEN +
         esp_random() % (MAIN_STRIPE_MAX_LEN - MAIN_STRIPE_MIN_LEN + 1);
     const int start = esp_random() % (cols - len + 1); // конец линии не выходит за экран
