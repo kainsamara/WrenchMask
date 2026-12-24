@@ -1,0 +1,177 @@
+#pragma once
+
+// Веб-страница управления маской. Один HTML без внешних ресурсов:
+// точка доступа не имеет интернета, все стили и скрипты встроены.
+// Палитра темной темы, тач-таргеты крупнее 44px, адаптив под телефон.
+
+static const char PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WrenchMask 2.0</title>
+<style>
+:root{--bg:#0F172A;--card:#1B2336;--fg:#F8FAFC;--muted:#94A3B8;--bd:#334155;--ac:#22C55E;--acd:#166534;--err:#EF4444}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:0 14px 32px;max-width:640px;margin:0 auto}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:18px 2px 10px;flex-wrap:wrap}
+h1{font-size:1.35rem;letter-spacing:.03em}
+h1 small{color:var(--muted);font-weight:400;font-size:.8rem}
+#vbat{color:var(--muted);font-variant-numeric:tabular-nums}
+#vbat.low{color:var(--err);font-weight:700}
+section{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:14px}
+h2{font-size:1rem;margin-bottom:12px;color:var(--fg)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
+button,input{font:inherit;color:var(--fg)}
+button{background:#223049;border:1px solid var(--bd);border-radius:10px;min-height:48px;padding:8px 12px;cursor:pointer;transition:background .15s,border-color .15s}
+button b{display:block;font-weight:600}
+button span{display:block;font-size:.75rem;color:var(--muted);margin-top:2px}
+button:hover{background:#2A3B58}
+button:active{background:#1E2C44}
+:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+.mbtn.sel{border-color:var(--ac);background:rgba(34,197,94,.14)}
+.picrow{display:flex;align-items:center;gap:10px;margin-top:12px}
+.picrow button{width:56px;font-size:1.3rem;padding:0}
+#picname{flex:1;text-align:center;color:var(--fg)}
+.row{display:flex;gap:8px;margin-top:10px}
+#phrase{flex:1;background:#0D1424;border:1px solid var(--bd);border-radius:10px;min-height:48px;padding:8px 12px}
+#phrase::placeholder{color:var(--muted)}
+.primary{background:var(--ac);border-color:var(--ac);color:#0F172A;font-weight:700;white-space:nowrap}
+.primary:hover{background:#16A34A}
+#hist{list-style:none;display:flex;flex-direction:column;gap:8px}
+#hist button{width:100%;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#hist .empty{color:var(--muted);font-size:.9rem;padding:4px 0}
+.setrow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;color:var(--muted)}
+.setrow b{color:var(--fg);font-weight:600}
+.hint{color:var(--muted);font-size:.8rem;margin-top:8px}
+#msg{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;max-width:92%;background:#223049;border:1px solid var(--bd);border-radius:10px;padding:10px 16px;display:none;font-size:.9rem;z-index:5}
+#msg.ok{border-color:var(--ac);color:var(--ac)}
+#msg.err{border-color:var(--err);color:var(--err)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+<h1>WrenchMask <small>2.0</small></h1>
+<div id="vbat">-.- В</div>
+</header>
+
+<section>
+<h2>Режим работы</h2>
+<div class="grid" id="modes"></div>
+<div class="picrow" id="picrow" hidden>
+<button id="prevpic" aria-label="Предыдущая картинка">&lt;</button>
+<span id="picname"></span>
+<button id="nextpic" aria-label="Следующая картинка">&gt;</button>
+</div>
+</section>
+
+<section>
+<h2>Своя фраза</h2>
+<div class="row">
+<input id="phrase" maxlength="69" placeholder="Текст для бегущей строки" aria-label="Текст для бегущей строки">
+<button class="primary" id="send">Запустить</button>
+</div>
+<div class="hint">Кириллица и латиница, до 69 байт. Фраза сохранится в списке ниже.</div>
+</section>
+
+<section>
+<h2>Последние фразы</h2>
+<ul id="hist"></ul>
+</section>
+
+<section>
+<h2>Настройки</h2>
+<div class="setrow"><span>Сеть</span><b id="ssid"></b></div>
+<div class="setrow"><span>Напряжение АКБ</span><b id="vbat2"></b></div>
+<div class="row">
+<input id="pass" type="password" maxlength="63" placeholder="Новый пароль Wi-Fi" aria-label="Новый пароль Wi-Fi">
+<button id="setpass">Сменить</button>
+</div>
+<div class="hint">От 8 до 63 символов. После смены пароля переподключитесь к сети вручную.</div>
+</section>
+
+<div id="msg" role="status"></div>
+
+<script>
+"use strict";
+var MAXBYTES=69,PASSMIN=8,PASSMAX=63,VLOW=2.7,POLLMS=5000,PICMODE=10;
+var MODES=[
+[0,"Главная","кресты и круги"],[1,"Строка","бегущий текст"],
+[2,"Мимими","мигание линий"],[3,"Миг","короткая вспышка"],
+[4,"Тревога","восклицания"],[5,"Вопрос","знаки вопроса"],
+[6,"Сердца","пульс"],[7,"Козел","GoGoat"],
+[8,"Фак","FuckYou"],[9,"Скобки","уголки"],[10,"Картинка","листается"]];
+var $=function(id){return document.getElementById(id)};
+var msgTimer=null;
+function showMsg(text,ok){var m=$("msg");m.textContent=text;m.className=ok?"ok":"err";m.style.display="block";clearTimeout(msgTimer);msgTimer=setTimeout(function(){m.style.display="none"},3000)}
+function post(url,params){return fetch(url,{method:"POST",body:new URLSearchParams(params)}).then(function(r){return r.json()})}
+function bytes(s){try{return new TextEncoder().encode(s).length}catch(e){return unescape(encodeURIComponent(s)).length}}
+function buildModes(){
+  var g=$("modes");g.innerHTML="";
+  MODES.forEach(function(m){
+    var b=document.createElement("button");
+    b.className="mbtn";b.dataset.id=m[0];
+    b.innerHTML="<b>"+m[1]+"</b><span>"+m[2]+"</span>";
+    b.addEventListener("click",function(){
+      post("/api/mode",{id:m[0]}).then(function(r){if(!r.ok)showMsg(r.error,false);loadState()}).catch(function(){showMsg("Нет связи с маской",false)});
+    });
+    g.appendChild(b);
+  });
+}
+function applyState(s){
+  var bs=document.querySelectorAll(".mbtn");
+  bs.forEach(function(b){b.classList.toggle("sel",+b.dataset.id===s.mode)});
+  $("picrow").hidden=s.mode!==PICMODE;
+  $("picname").textContent=s.picname||"";
+  $("ssid").textContent=s.ssid;
+  var v=s.vbat.toFixed(2)+" В";
+  $("vbat").textContent=v;
+  $("vbat").classList.toggle("low",s.vbat>0&&s.vbat<VLOW);
+  $("vbat2").textContent=v;
+}
+function loadState(){
+  fetch("/api/state").then(function(r){return r.json()}).then(applyState).catch(function(){});
+}
+function loadHistory(){
+  fetch("/api/history").then(function(r){return r.json()}).then(function(list){
+    var h=$("hist");h.innerHTML="";
+    if(!list.length){var li=document.createElement("li");li.className="empty";li.textContent="Пока пусто";h.appendChild(li);return}
+    list.forEach(function(t){
+      var li=document.createElement("li");
+      var b=document.createElement("button");
+      b.textContent=t;b.title=t;
+      b.addEventListener("click",function(){sendText(t)});
+      li.appendChild(b);h.appendChild(li);
+    });
+  }).catch(function(){});
+}
+function sendText(t){
+  if(bytes(t)>MAXBYTES){showMsg("Фраза длиннее "+MAXBYTES+" байт",false);return}
+  post("/api/text",{text:t}).then(function(r){
+    if(r.ok){showMsg("Запущено",true);loadHistory()}else showMsg(r.error,false);
+  }).catch(function(){showMsg("Нет связи с маской",false)});
+}
+$("send").addEventListener("click",function(){
+  var v=$("phrase").value.trim();
+  if(!v){showMsg("Введите фразу",false);return}
+  sendText(v);
+});
+$("prevpic").addEventListener("click",function(){post("/api/mode",{id:PICMODE,pic:"prev"}).then(loadState)});
+$("nextpic").addEventListener("click",function(){post("/api/mode",{id:PICMODE,pic:"next"}).then(loadState)});
+$("setpass").addEventListener("click",function(){
+  var p=$("pass").value;
+  if(p.length<PASSMIN||p.length>PASSMAX){showMsg("Пароль от "+PASSMIN+" до "+PASSMAX+" символов",false);return}
+  post("/api/password",{pass:p}).then(function(r){
+    if(r.ok){showMsg("Пароль изменен, переподключитесь",true);$("pass").value=""}
+    else showMsg(r.error,false);
+  }).catch(function(){showMsg("Нет связи с маской",false)});
+});
+buildModes();
+loadState();
+loadHistory();
+setInterval(loadState,POLLMS);
+</script>
+</body>
+</html>
+)rawliteral";

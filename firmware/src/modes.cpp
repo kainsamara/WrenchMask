@@ -1,0 +1,356 @@
+#include "modes.h"
+#include "config.h"
+#include "display.h"
+#include "emoticons.h"
+#include "font.h"
+#include "storage.h"
+
+// Режимы работы маски. Анимации перенесены из Wrench Mask 1.6,
+// счетчики итераций loop заменены на тайминги от millis().
+
+namespace Modes {
+
+// Таблица картинок для листания и веб-выбора.
+// Порядок соответствует листанию по ASCII-кодам из 1.6,
+// invaders2 и invaders3 возвращены в строй сразу после invaders.
+struct PicEntry {
+  const char* name;
+  const uint8_t (*frame)[MATRIX_BYTES];
+};
+
+static const PicEntry picTable[] = {
+  {"Кресты", crosses},
+  {"Круги", circles},
+  {"ТЕСТ", test},
+  {"О", oo},
+  {"ОО", ooes},
+  {"Равенства", equalz},
+  {"Наклон влево", browns},
+  {"Наклон вправо", brownz},
+  {"Дефисы", defis},
+  {"Зигзаги", zz},
+  {"Точки с запятой", semicolon},
+  {"Проценты", percent},
+  {"Решетки", octotorp},
+  {"Собаки", at},
+  {"Доллары", bucks},
+  {"Скобки", spares},
+  {"Волны", lines},
+  {"Волна", mig},
+  {"Лисы", fox},
+  {"Полосы", cyber},
+  {"Восклицания", alert},
+  {"Вопросы", questions},
+  {"Пришелец", invaders},
+  {"Пришелец 2", invaders2},
+  {"Пришелец 3", invaders3},
+  {"Пакман", pacman},
+  {"Фак", fuck},
+  {"Козел", goat},
+  {"Сердца мини", heartsmini},
+  {"Сердца", hearts},
+  {"Батарея", lowbatt},
+  {"Полный экран", lantern},
+};
+
+static const uint8_t PIC_COUNT = sizeof(picTable) / sizeof(picTable[0]);
+
+static const char* const modeNames[MODE_COUNT] = {
+  "Главная анимация",
+  "Бегущая строка",
+  "Мимими",
+  "Миг",
+  "Тревога",
+  "Вопрос",
+  "Сердца",
+  "Козел",
+  "Фак",
+  "Скобки",
+  "Картинка",
+  "Батарея разряжена",
+};
+
+// ----- состояние режимов -----
+static uint8_t mode = MODE_MAIN;     // текущий режим
+static uint8_t prevMode = MODE_MAIN; // режим до временной анимации
+static uint8_t picIndex = 0;         // индекс картинки в таблице
+static char text[TEXT_BUFFER_SIZE];  // фраза бегущей строки
+
+static uint32_t phaseStart = 0;   // millis() старта текущей фазы анимации
+static uint8_t phaseRepeats = 0;  // счетчик повторов временных анимаций
+static uint8_t mainPhase = 0;     // фаза главной анимации: 0 кресты, 1 сдвиг, 2 круги
+static uint8_t mainShifts = 0;    // счетчик сдвигов в фазе 1
+static uint32_t textTimer = 0;    // время последнего шага бегущей строки
+static uint8_t textCol = 0;       // номер выводимого пикселя глифа
+static uint16_t textPos = 0;      // позиция символа во фразе
+
+static void resetAnimation() {
+  phaseStart = millis();
+  phaseRepeats = 0;
+  mainPhase = 0;
+  mainShifts = 0;
+  textTimer = millis();
+  textCol = 0;
+  textPos = 0;
+  Display::copy(Display::buff, zeros);
+}
+
+static void saveState() {
+  Storage::setMode(mode);
+  Storage::setPic(picIndex);
+}
+
+// Завершение временной анимации: возврат в прежний режим.
+// В отличие от setMode, не затирает prevMode текущим временным режимом.
+static void finishAnimation() {
+  mode = (prevMode == MODE_LOWBATT) ? MODE_MAIN : prevMode;
+  resetAnimation();
+  saveState();
+}
+
+void begin() {
+  strncpy(text, Storage::getText().c_str(), TEXT_BUFFER_SIZE - 1);
+  text[TEXT_BUFFER_SIZE - 1] = 0;
+  picIndex = Storage::getPic();
+  if (picIndex >= PIC_COUNT) picIndex = 0;
+  mode = Storage::getMode();
+  if (mode >= MODE_COUNT) mode = MODE_MAIN;
+  prevMode = mode;
+  resetAnimation();
+}
+
+void service() {
+  switch (mode) {
+    case MODE_MAIN: {
+      uint32_t elapsed = millis() - phaseStart;
+      if (mainPhase == 0) { // кресты
+        if (elapsed >= MAIN_CROSSES_MS) {
+          mainPhase = 1;
+          mainShifts = 0;
+          phaseStart = millis();
+        } else {
+          Display::copy(Display::buff, crosses);
+        }
+      } else if (mainPhase == 1) { // серия сдвигов
+        if (mainShifts >= MAIN_SHIFT_STEPS) {
+          mainPhase = 2;
+          phaseStart = millis();
+        } else if (elapsed >= MAIN_SHIFT_STEP_MS) {
+          Display::shift();
+          mainShifts++;
+          phaseStart = millis();
+        }
+      } else { // круги
+        if (elapsed >= MAIN_CIRCLES_MS) {
+          mainPhase = 0;
+          phaseStart = millis();
+        } else {
+          Display::copy(Display::buff, circles);
+        }
+      }
+      break;
+    }
+
+    case MODE_TEXT: {
+      // перенос showtext из 1.6: вывод глифа по колонкам со сдвигом буфера
+      if (textCol == FONT_ADVANCE_STEPS) {
+        if (text[textPos + 1] != 0) {
+          textPos++;
+          textCol = 0;
+        } else {
+          textPos = 0;
+        }
+      }
+      if (millis() - textTimer >= TEXT_STEP_MS) {
+        textTimer = millis();
+        // пропуск старшего байта кириллицы UTF-8 (ценой буквы ё, как в 1.6)
+        if ((uint8_t)text[textPos] == 208 || (uint8_t)text[textPos] == 209) {
+          textPos++;
+          if (text[textPos] == 0) textPos = 0;
+        }
+        Display::shift();
+        for (int i = 0; i < FONT_ROWS; i++) {
+          uint8_t let = getFont(text[textPos], i);
+          Display::buff[i][2] |= 0b00000001 & (let >> textCol);
+        }
+        textCol++;
+      }
+      break;
+    }
+
+    case MODE_MIMIMI: {
+      uint32_t period = MIMIMI_ON_MS + MIMIMI_OFF_MS;
+      uint32_t elapsed = millis() - phaseStart;
+      if (elapsed >= period) {
+        phaseStart += period;
+        elapsed = 0;
+        phaseRepeats++;
+        if (phaseRepeats >= MIMIMI_REPEATS) {
+          phaseRepeats = 0;
+          finishAnimation();
+          return;
+        }
+      }
+      Display::copy(Display::buff, (elapsed < MIMIMI_ON_MS) ? lines : zeros);
+      break;
+    }
+
+    case MODE_MIMIMIG: {
+      if (millis() - phaseStart >= MIMIMIG_MS) {
+        finishAnimation();
+        return;
+      }
+      Display::copy(Display::buff, mig);
+      break;
+    }
+
+    case MODE_ALERT:
+    case MODE_QUESTION: {
+      uint32_t period = BLINK_ON_MS + BLINK_OFF_MS;
+      uint32_t elapsed = millis() - phaseStart;
+      if (elapsed >= period) {
+        phaseStart += period;
+        elapsed = 0;
+      }
+      const uint8_t (*frame)[MATRIX_BYTES] =
+          (mode == MODE_ALERT) ? alert : questions;
+      Display::copy(Display::buff, (elapsed < BLINK_ON_MS) ? frame : zeros);
+      break;
+    }
+
+    case MODE_HEARTS: {
+      uint32_t period = HEARTS_BIG_MS + HEARTS_MINI_MS;
+      uint32_t elapsed = millis() - phaseStart;
+      if (elapsed >= period) {
+        phaseStart += period;
+        elapsed = 0;
+      }
+      Display::copy(Display::buff, (elapsed < HEARTS_BIG_MS) ? hearts : heartsmini);
+      break;
+    }
+
+    case MODE_GOAT: Display::copy(Display::buff, goat); break;
+    case MODE_FUCK: Display::copy(Display::buff, fuck); break;
+    case MODE_SPARES: Display::copy(Display::buff, spares); break;
+
+    case MODE_PIC: Display::copy(Display::buff, picTable[picIndex].frame); break;
+
+    case MODE_LOWBATT: {
+      uint32_t period = LOWBATT_ON_MS + LOWBATT_OFF_MS;
+      uint32_t elapsed = millis() - phaseStart;
+      if (elapsed >= period) {
+        phaseStart += period;
+        elapsed = 0;
+        phaseRepeats++;
+        if (phaseRepeats >= LOWBATT_REPEATS) {
+          phaseRepeats = 0;
+          finishAnimation();
+          return;
+        }
+      }
+      Display::copy(Display::buff, (elapsed < LOWBATT_ON_MS) ? lowbatt : zeros);
+      break;
+    }
+
+    default:
+      setMode(MODE_MAIN);
+      break;
+  }
+}
+
+void setMode(uint8_t newMode) {
+  if (newMode >= MODE_COUNT) newMode = MODE_MAIN;
+  if (newMode != mode) prevMode = mode;
+  mode = newMode;
+  resetAnimation();
+  saveState();
+}
+
+uint8_t getMode() {
+  return mode;
+}
+
+const char* getModeName() {
+  return modeNames[mode];
+}
+
+void setPic(uint8_t pic) {
+  if (pic >= PIC_COUNT) pic = 0;
+  picIndex = pic;
+  if (mode != MODE_PIC) setMode(MODE_PIC);
+  else saveState();
+}
+
+uint8_t getPic() {
+  return picIndex;
+}
+
+const char* getPicName() {
+  return picTable[picIndex].name;
+}
+
+void nextPic() {
+  picIndex = (picIndex + 1) % PIC_COUNT;
+  if (mode == MODE_PIC) saveState();
+}
+
+void prevPic() {
+  picIndex = (picIndex == 0) ? (PIC_COUNT - 1) : (picIndex - 1);
+  if (mode == MODE_PIC) saveState();
+}
+
+// Листание кнопками, как nextmode/prevmode из 1.6: ходит по картинкам.
+// Если текущий режим не картинка, запоминает его и открывает последнюю выбранную.
+void nextMode() {
+  if (mode != MODE_PIC) setMode(MODE_PIC);
+  else nextPic();
+}
+
+void prevMode() {
+  if (mode != MODE_PIC) setMode(MODE_PIC);
+  else prevPic();
+}
+
+void setText(const String& newText) {
+  strncpy(text, newText.c_str(), TEXT_BUFFER_SIZE - 1);
+  text[TEXT_BUFFER_SIZE - 1] = 0;
+  if (text[0] == 0) strcpy(text, TEXT_DEFAULT); // пустой буфер недопустим: getFont ушел бы за массив
+  Storage::setText(text);
+}
+
+const char* getText() {
+  return text;
+}
+
+void triggerLowBatt() {
+  if (mode == MODE_LOWBATT) return;
+  prevMode = mode;
+  mode = MODE_LOWBATT;
+  resetAnimation();
+}
+
+// Маппинг кнопок, перенесен из 1.6 с исправлением бага:
+// в 1.6 длинные 4 и 5 вели в мертвые режимы, здесь это листание картинок.
+void onKeyShort(uint8_t keyNum) {
+  switch (keyNum) {
+    case 1: setMode(MODE_MAIN); break;
+    case 2: setMode(MODE_ALERT); break;
+    case 3: setMode(MODE_MIMIMIG); break;
+    case 4: setMode(MODE_MIMIMI); break;
+    case 5: nextMode(); break;
+    default: break;
+  }
+}
+
+void onKeyLong(uint8_t keyNum) {
+  switch (keyNum) {
+    case 1: setMode(MODE_TEXT); break;
+    case 2: setMode(MODE_QUESTION); break;
+    case 3: setMode(MODE_HEARTS); break;
+    case 4: prevMode(); break;
+    case 5: nextMode(); break;
+    default: break;
+  }
+}
+
+} // namespace Modes
