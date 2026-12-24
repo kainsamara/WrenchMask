@@ -101,6 +101,16 @@ static uint32_t zerosDurMs = MAIN_ZEROS_MIN_MS;     // случайная дли
 static uint32_t textTimer = 0;    // время последнего шага бегущей строки
 static uint8_t textCol = 0;       // номер выводимого пикселя глифа
 static uint16_t textPos = 0;      // позиция символа во фразе
+static uint8_t textTail = 0;      // оставшихся пустых шагов до полного выезда хвоста
+
+// Фазы бегущей строки: чистый экран -> проход фразы (колонки глифов, затем
+// выезд хвоста пустыми колонками) -> снова чистый экран. Очистка отделяет
+// проходы друг от друга и снимает мусор с прежнего режима.
+enum TextPhase : uint8_t {
+  TEXT_PH_CLEAR,  // пауза чистого экрана перед въездом строки
+  TEXT_PH_SCROLL, // прокрутка фразы до полного выезда
+};
+static TextPhase textPhase = TEXT_PH_CLEAR; // текущая фаза бегущей строки
 
 // Признак "кадр уже на экране": кадр перерисовывается и отдается на показ
 // только при реальном изменении, present() не чаще готового кадра.
@@ -145,6 +155,21 @@ static void enterMainPhase(MainPhase next) {
   }
 }
 
+// Вход в фазу чистого экрана бегущей строки: пустой кадр сразу на показ,
+// фраза сбрасывается на первый символ. Вызывается при входе в режим
+// (вместе с resetAnimation) и после полного выезда каждого прохода.
+static void enterTextClear() {
+  textPhase = TEXT_PH_CLEAR;
+  textTimer = millis();
+  textPos = 0;
+  textCol = 0;
+  textTail = 0;
+  Display::copy(Display::buff, zeros);
+  // Отдать пустой кадр немедленно: без этого прежний кадр висел бы
+  // до конца паузы очистки (A52)
+  Display::present();
+}
+
 static void resetAnimation() {
   phaseRepeats = 0;
   // смена режима и сброс начинают с длинных крестов, длительность - новый рандом
@@ -155,9 +180,9 @@ static void resetAnimation() {
   blinkOn = false;
   Display::copy(Display::buff, zeros); // текст начинается с чистого экрана
   if (mode == MODE_TEXT) {
-    // Отдать пустой кадр немедленно: без этого прежний кадр висел бы
-    // до первого шага строки, а это 120-240 мс (A52)
-    Display::present();
+    // Живой MODE_TEXT при любом сбросе (вход в режим кнопкой или вебом,
+    // возврат из временной анимации, смена скорости) идет с фазы очистки
+    enterTextClear();
   }
 }
 
@@ -264,6 +289,19 @@ void service() {
 
     case MODE_TEXT: {
       // перенос showtext из 1.6: вывод глифа по колонкам со сдвигом буфера.
+      // Цикл прохода: фаза очистки -> колонки глифов всей фразы -> выезд
+      // хвоста пустыми колонками -> снова фаза очистки.
+
+      // Фаза очистки: пустой кадр отдан при входе в фазу, выдерживаем
+      // паузу TEXT_CLEAR_MS, затем начинаем проход с первого символа.
+      if (textPhase == TEXT_PH_CLEAR) {
+        if (millis() - textTimer >= animMs(TEXT_CLEAR_MS)) {
+          textPhase = TEXT_PH_SCROLL;
+          textTimer = millis(); // первый шаг строки - через полный шаг
+        }
+        break;
+      }
+
       // Сравнение >= вместо == и сброс textCol в обеих ветках: раньше после
       // последнего символа фразы textCol не сбрасывался, дорастал до
       // переполнения uint8_t, и условие == FONT_ADVANCE_STEPS не срабатывало
@@ -272,26 +310,49 @@ void service() {
         if (text[textPos + 1] != 0) {
           textPos++;
         } else {
-          textPos = 0;
+          // последний символ фразы исчерпан: хвост выезжает шириной экрана
+          textTail = MATRIX_BYTES * 8;
         }
         textCol = 0;
       }
-      if (millis() - textTimer >= animMs(TEXT_STEP_MS)) {
-        textTimer = millis();
-        // пропуск старшего байта кириллицы UTF-8 (ценой буквы ё, как в 1.6)
-        if ((uint8_t)text[textPos] == UTF8_CYR_LEAD_1 ||
-            (uint8_t)text[textPos] == UTF8_CYR_LEAD_2) {
-          textPos++;
-          if (text[textPos] == 0) textPos = 0;
-        }
+
+      // Накопительный таймер шага: отсчет от прошлого шага, а не от момента
+      // вызова service, поэтому джиттер loop не накапливается и не съедает
+      // шаги - средняя скорость прокрутки держится точной.
+      uint32_t stepMs = animMs(TEXT_STEP_MS);
+      uint32_t now = millis();
+      uint32_t elapsed = now - textTimer;
+      if (elapsed < stepMs) break;
+      // После длинной задержки loop не догоняем упущенное очередью сдвигов
+      // (это дало бы рывки): максимум один шаг за service, отсчет
+      // возобновляется с одного невыполненного шага.
+      textTimer = (elapsed >= 2 * stepMs) ? (now - stepMs) : (textTimer + stepMs);
+
+      if (textTail > 0) {
+        // Выезд хвоста: входит пустая колонка, строка покидает экран.
+        textTail--;
         Display::shift();
-        for (int i = 0; i < FONT_ROWS; i++) {
-          uint8_t let = getFont(text[textPos], i);
-          Display::buff[i][2] |= 0b00000001 & (let >> textCol);
+        if (textTail == 0) {
+          enterTextClear(); // хвост выехал: очистка и пауза перед новым проходом
+        } else {
+          Display::present(); // шаг хвоста сформирован: отдаем кадр на показ
         }
-        textCol++;
-        Display::present(); // шаг строки сформирован: отдаем кадр на показ
+        break;
       }
+
+      // пропуск старшего байта кириллицы UTF-8 (ценой буквы ё, как в 1.6)
+      if ((uint8_t)text[textPos] == UTF8_CYR_LEAD_1 ||
+          (uint8_t)text[textPos] == UTF8_CYR_LEAD_2) {
+        textPos++;
+        if (text[textPos] == 0) textPos = 0;
+      }
+      Display::shift();
+      for (int i = 0; i < FONT_ROWS; i++) {
+        uint8_t let = getFont(text[textPos], i);
+        Display::buff[i][2] |= 0b00000001 & (let >> textCol);
+      }
+      textCol++;
+      Display::present(); // шаг строки сформирован: отдаем кадр на показ
       break;
     }
 
