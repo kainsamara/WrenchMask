@@ -73,18 +73,25 @@ static void scanFrame(const uint8_t (*frame)[MATRIX_BYTES]) {
   latchBlank(); // после последней строки ни одна строка не светит
 }
 
-// Задача развертки: бесконечный цикл проходов. Свап буферов делается только
-// здесь и только между проходами; loopTask узнает о свапе по сбросу флага.
+// Задача развертки: бесконечный цикл проходов фиксированного периода.
+// Свап буферов делается только здесь и только между проходами; loopTask
+// узнает о свапе по сбросу флага.
 static void displayTask(void*) {
+  TickType_t lastWake = xTaskGetTickCount(); // отсчет периода от старта задачи
   for (;;) {
-    if (frameReady.load()) {
+    // Свап под атомарным exchange: флаг гасят той же операцией и задача,
+    // и таймаут present(), поэтому ровно одна из сторон получает true (A48)
+    if (frameReady.exchange(false)) {
       uint8_t (*tmp)[MATRIX_BYTES] = front;
       front = buff;
       buff = tmp;
-      frameReady.store(false); // после свапа back снова принадлежит loopTask
+      // после свапа back снова принадлежит loopTask
     }
     scanFrame(front);
-    vTaskDelay(1); // равномерная пауза между проходами и уступка CPU
+    // Фиксированный период прохода вместо vTaskDelay(1): тот квантовал
+    // период тиком (4-5 мс с дрожанием), скважность строк прыгала - риск
+    // подмаргивания. vTaskDelayUntil держит точный такт 200 Гц (A51)
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(MATRIX_REFRESH_MS));
   }
 }
 
@@ -96,7 +103,11 @@ void begin() {
   latchBlank(); // сразу пустой кадр: случайное состояние регистров не светит
   // пустой кадр в оба буфера: до первого present() задача показывает front
   memset(frames, 0, sizeof(frames));
-  xTaskCreate(displayTask, "display", 2048, nullptr, 2, nullptr);
+  if (xTaskCreate(displayTask, "display", 2048, nullptr, 2, nullptr) != pdPASS) {
+    // Задача не создана: матрица не обновится, но прошивка жива - веб и кнопки
+    // работают, present() при мертвой задаче честно таймаутится (A53)
+    Serial.println("display: задача развертки не создана, матрица не обновится");
+  }
 }
 
 // Кадр в buff сформирован полностью: помечаем его готовым и ждем, пока
@@ -110,7 +121,19 @@ void present() {
   frameReady.store(true);
   uint32_t waitStart = millis();
   while (frameReady.load()) {
-    if (millis() - waitStart > TIMEOUT_MS) break;
+    if (millis() - waitStart > TIMEOUT_MS) {
+      // Таймаут: гасим флаг тем же атомарным exchange, что и свап в задаче.
+      // Именно exchange закрывает гонку "таймаут против свапа": флаг атомарно
+      // забирает ровно одна сторона. Если нам вернулся true - задача флаг
+      // не забирала, свапа не было, buff по-прежнему принадлежит loopTask
+      // и в него можно писать следующий кадр. Если false - свап успел
+      // произойти прямо в момент таймаута, буфер уже сменился. Plain-запись
+      // false без exchange рассинхронила бы протокол: мы погасили бы флаг
+      // поверх свапа, следующий present() вернулся бы мгновенно, и loop
+      // писал бы в буфер, который вот-вот отдадут задаче (A48).
+      frameReady.exchange(false);
+      break;
+    }
     delay(1); // пропуск такта: задача развертки успевает сделать свап
   }
 }

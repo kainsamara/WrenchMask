@@ -151,6 +151,18 @@ static void resetAnimation() {
   frameShown = false; // первый service() нарисует и покажет кадр
   blinkOn = false;
   Display::copy(Display::buff, zeros); // текст начинается с чистого экрана
+  if (mode == MODE_TEXT) {
+    // Отдать пустой кадр немедленно: без этого прежний кадр висел бы
+    // до первого шага строки, а это 120-240 мс (A52)
+    Display::present();
+  }
+}
+
+// Сброс флага перерисовки: следующий service() снова нарисует и покажет кадр.
+// Нужен при смене picIndex при уже активном MODE_PIC: setMode здесь не вызывается,
+// resetAnimation не проходит, и статичный кадр оставался бы прежним (A49).
+static void requestRedraw() {
+  frameShown = false;
 }
 
 // Сохранение состояния в NVS. Вызывается только для постоянных режимов.
@@ -196,14 +208,17 @@ void service() {
           break;
 
         case MAIN_PH_GLITCH_OUT: // рваный переход кресты -> нули
-          if (glitchFrame >= MAIN_GLITCH_FRAMES) {
-            mainPhase = MAIN_PH_ZEROS;
+          // Сначала таймер шага, выход из фазы внутри него: каждый глитч-кадр,
+          // включая четвертый, держится полный шаг, а не один проход loop (A50)
+          if (elapsed >= animMs(MAIN_GLITCH_FRAME_MS)) {
             phaseStart = millis();
-            frameShown = false; // кадр нулей нарисует ветка ZEROS
-          } else if (elapsed >= animMs(MAIN_GLITCH_FRAME_MS)) {
-            glitchFrame++;
-            phaseStart = millis();
-            renderGlitchFrame(crosses, zeros);
+            if (glitchFrame >= MAIN_GLITCH_FRAMES) {
+              mainPhase = MAIN_PH_ZEROS;
+              frameShown = false; // кадр нулей нарисует ветка ZEROS
+            } else {
+              glitchFrame++;
+              renderGlitchFrame(crosses, zeros);
+            }
           }
           break;
 
@@ -220,14 +235,16 @@ void service() {
           break;
 
         case MAIN_PH_GLITCH_IN: // рваный переход нули -> кресты
-          if (glitchFrame >= MAIN_GLITCH_FRAMES) {
-            mainPhase = MAIN_PH_CROSSES;
+          // Таймер шага первым, выход из фазы внутри него (A50, симметрично GLITCH_OUT)
+          if (elapsed >= animMs(MAIN_GLITCH_FRAME_MS)) {
             phaseStart = millis();
-            frameShown = false; // кадр крестов нарисует ветка CROSSES
-          } else if (elapsed >= animMs(MAIN_GLITCH_FRAME_MS)) {
-            glitchFrame++;
-            phaseStart = millis();
-            renderGlitchFrame(zeros, crosses);
+            if (glitchFrame >= MAIN_GLITCH_FRAMES) {
+              mainPhase = MAIN_PH_CROSSES;
+              frameShown = false; // кадр крестов нарисует ветка CROSSES
+            } else {
+              glitchFrame++;
+              renderGlitchFrame(zeros, crosses);
+            }
           }
           break;
       }
@@ -401,8 +418,11 @@ const char* getModeName() {
 void setPic(uint8_t pic) {
   if (pic >= PIC_COUNT) pic = 0;
   picIndex = pic;
-  if (mode != MODE_PIC) setMode(MODE_PIC);
-  else saveState();
+  if (mode != MODE_PIC) setMode(MODE_PIC); // resetAnimation там сбросит frameShown
+  else {
+    requestRedraw(); // индекс сменился при активном MODE_PIC: перерисовать кадр (A49)
+    saveState();
+  }
 }
 
 uint8_t getPic() {
@@ -419,12 +439,18 @@ const char* getPicName() {
 
 void nextPic() {
   picIndex = (picIndex + 1) % PIC_COUNT;
-  if (mode == MODE_PIC) saveState();
+  if (mode == MODE_PIC) {
+    requestRedraw(); // без сброса флага экран не обновился бы (A49)
+    saveState();
+  }
 }
 
 void prevPic() {
   picIndex = (picIndex == 0) ? (PIC_COUNT - 1) : (picIndex - 1);
-  if (mode == MODE_PIC) saveState();
+  if (mode == MODE_PIC) {
+    requestRedraw(); // без сброса флага экран не обновился бы (A49)
+    saveState();
+  }
 }
 
 // Листание кнопками, как nextmode/prevmode из 1.6: ходит по картинкам.
