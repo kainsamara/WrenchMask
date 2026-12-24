@@ -108,9 +108,10 @@ button:active{background:#1E2C44}
 
 <script>
 "use strict";
-// Дефолты скорости здесь - единственное статическое место на странице (A29):
-// до первого опроса /api/state это 0.5/0.25/2.0, дальше все из ответа.
-var LIM={maxlen:69,passmin:8,passmax:63,picmode:10,vlow:2.7,speed:0.5,speedmin:0.25,speedmax:2,speedstep:0.05},POLLMS=5000;
+// Резервные значения LIM действуют только до первого опроса /api/state,
+// источник истины - ответ /api/state (значения из config.h) (A29, A69):
+// до первого опроса скорость 0.5/0.25/3.0, дальше все из ответа.
+var LIM={maxlen:150,passmin:8,passmax:63,picmode:10,vlow:2.7,speed:0.5,speedmin:0.25,speedmax:3.0,speedstep:0.05},POLLMS=5000;
 var speedDrag=false,speedPending=false,speedSendTimer=null;
 var MODES=[
 [0,"Главная","кресты и круги"],[1,"Строка","бегущий текст"],

@@ -205,9 +205,24 @@ static void finishAnimation() {
   resetAnimation();
 }
 
+// Обрезка висячих lead-байтов кириллицы (D0/D1) в конце фразы (A68):
+// обрыв двухбайтовой пары UTF-8 на конце в скролле сворачивал проход
+// на начало, и строка крутилась вечно, без хвоста и фазы очистки.
+// Если после обрезки фраза пуста - дефолтная: пустой буфер недопустим,
+// getFont ушел бы за массив.
+static void sanitizeTextTail() {
+  size_t len = strlen(text);
+  while (len > 0 && ((uint8_t)text[len - 1] == UTF8_CYR_LEAD_1 ||
+                     (uint8_t)text[len - 1] == UTF8_CYR_LEAD_2)) {
+    text[--len] = 0;
+  }
+  if (text[0] == 0) strcpy(text, TEXT_DEFAULT);
+}
+
 void begin() {
   strncpy(text, Storage::getText().c_str(), TEXT_BUFFER_SIZE - 1);
   text[TEXT_BUFFER_SIZE - 1] = 0;
+  sanitizeTextTail(); // фраза из NVS проходит ту же обрезку хвоста (A68)
   picIndex = Storage::getPic();
   if (picIndex >= PIC_COUNT) picIndex = 0;
   mode = Storage::getMode();
@@ -344,7 +359,18 @@ void service() {
       if ((uint8_t)text[textPos] == UTF8_CYR_LEAD_1 ||
           (uint8_t)text[textPos] == UTF8_CYR_LEAD_2) {
         textPos++;
-        if (text[textPos] == 0) textPos = 0;
+        if (text[textPos] == 0) {
+          // Защитный уровень (A68): за lead-байтом стоит терминатор - это
+          // висячий хвост конца фразы, проход исчерпан. Раньше textPos
+          // сворачивался на 0 и строка крутилась вечно без хвоста и CLEAR.
+          // Завершаем проход: хвост, затем фаза очистки. Текущий тик
+          // отрабатываем как шаг хвоста - пустая колонка со сдвигом.
+          textPos = 0;
+          textTail = MATRIX_BYTES * 8;
+          Display::shift();
+          Display::present();
+          break;
+        }
       }
       Display::shift();
       for (int i = 0; i < FONT_ROWS; i++) {
@@ -540,7 +566,7 @@ void prevMode() {
 void setText(const String& newText) {
   strncpy(text, newText.c_str(), TEXT_BUFFER_SIZE - 1);
   text[TEXT_BUFFER_SIZE - 1] = 0;
-  if (text[0] == 0) strcpy(text, TEXT_DEFAULT); // пустой буфер недопустим: getFont ушел бы за массив
+  sanitizeTextTail(); // висячий lead-байт конца и пустота заменяются дефолтом (A68)
   Storage::setText(text);
 }
 
