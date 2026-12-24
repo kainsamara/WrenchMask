@@ -83,16 +83,24 @@ static float speedMul = ANIM_SPEED_DEFAULT; // множитель скорост
 static uint32_t phaseStart = 0;   // millis() старта текущей фазы анимации
 static uint8_t phaseRepeats = 0;  // счетчик повторов временных анимаций
 
-// Фазы главной анимации: CROSSES -> GLITCH_OUT -> ZEROS -> GLITCH_IN -> CROSSES.
-// Кресты - основная фаза, нули - короткая пауза, глитчи - рваные переходы.
+// Фазы главной анимации по спецификации пользователя, строго по порядку:
+// длинные кресты -> блэк-аут -> повтор крестов -> полосы на крестах ->
+// блэк-аут -> нули -> полосы на нулях -> блэк-аут -> снова кресты.
+// Круги (кадр circles) пользователь называет нулями: это нолики в игре.
 enum MainPhase : uint8_t {
-  MAIN_PH_CROSSES,
-  MAIN_PH_GLITCH_OUT,
-  MAIN_PH_ZEROS,
-  MAIN_PH_GLITCH_IN,
+  MAIN_PH_CROSSES_LONG,        // длинные кресты, длительность случайная
+  MAIN_PH_BLANK_SHORT,         // короткий блэк-аут
+  MAIN_PH_CROSSES_SECOND,      // повтор крестов
+  MAIN_PH_STRIPES_CROSSES,     // полосы поверх крестов
+  MAIN_PH_BLANK_AFTER_CROSSES, // блэк-аут после полос на крестах
+  MAIN_PH_ZEROS,               // нули (кадр circles), длительность случайная
+  MAIN_PH_STRIPES_ZEROS,       // полосы поверх нулей
+  MAIN_PH_BLANK_AFTER_ZEROS,   // блэк-аут после полос на нулях
 };
-static uint8_t mainPhase = MAIN_PH_CROSSES; // текущая фаза главной анимации
-static uint8_t glitchFrame = 0;             // номер текущего глитч-кадра
+static MainPhase mainPhase = MAIN_PH_CROSSES_LONG; // текущая фаза главной анимации
+static uint32_t crossesDurMs = MAIN_CROSSES_MIN_MS; // случайная длительность крестов, базовые мс
+static uint32_t zerosDurMs = MAIN_ZEROS_MIN_MS;     // случайная длительность нулей, базовые мс
+static uint32_t stripesTimer = 0; // время последней перегенерации полос
 static uint32_t textTimer = 0;    // время последнего шага бегущей строки
 static uint8_t textCol = 0;       // номер выводимого пикселя глифа
 static uint16_t textPos = 0;      // позиция символа во фразе
@@ -122,33 +130,48 @@ static void showFrame(const uint8_t (*src)[MATRIX_BYTES]) {
   Display::present();
 }
 
-// Один глитч-кадр перехода между кадрами from и to: каждая строка случайно
-// берется из уходящего кадра, из приходящего или заполняется случайными
-// байтами - получается рваная картинка, связанная с обоими кадрами.
-// esp_random() - аппаратный RNG ESP32 (радио WiFi активно), поэтому каждый
-// глитч-кадр отличается от предыдущего.
-static void renderGlitchFrame(const uint8_t (*from)[MATRIX_BYTES],
-                               const uint8_t (*to)[MATRIX_BYTES]) {
+// Кадр с полосами поверх базового: копия базового кадра, поверх которой
+// случайно выбранные строки залиты целиком (все 24 колонки, 0xFF на байт).
+// Вероятность попадания каждой строки MAIN_STRIPE_CHANCE_PERCENT,
+// набор залитых строк перегенерируется по таймеру фазы - живой глитч.
+// esp_random() - аппаратный RNG ESP32, каждый набор строк свой.
+static void renderStripesFrame(const uint8_t (*base)[MATRIX_BYTES]) {
+  Display::copy(Display::buff, base);
   for (int i = 0; i < MATRIX_ROWS; i++) {
-    uint32_t dice = esp_random() % 3;
-    for (int j = 0; j < MATRIX_BYTES; j++) {
-      Display::buff[i][j] = (dice == 0) ? from[i][j]
-                          : (dice == 1) ? to[i][j]
-                          : (uint8_t)esp_random();
+    if (esp_random() % 100 < MAIN_STRIPE_CHANCE_PERCENT) {
+      for (int j = 0; j < MATRIX_BYTES; j++) {
+        Display::buff[i][j] = 0xFF;
+      }
     }
   }
   Display::present();
 }
 
-static void resetAnimation() {
+// Равномерно случайная длительность в диапазоне [minMs, maxMs], базовые мс.
+static uint32_t randomDuration(uint32_t minMs, uint32_t maxMs) {
+  return minMs + esp_random() % (maxMs - minMs + 1);
+}
+
+// Вход в фазу главной анимации: сброс таймера фазы и флага кадра,
+// для случайных по длительности фаз - новый рандом (каждый цикл свой).
+static void enterMainPhase(MainPhase next) {
+  mainPhase = next;
   phaseStart = millis();
+  frameShown = false; // первый service() новой фазы нарисует и покажет кадр
+  if (next == MAIN_PH_CROSSES_LONG) {
+    crossesDurMs = randomDuration(MAIN_CROSSES_MIN_MS, MAIN_CROSSES_MAX_MS);
+  } else if (next == MAIN_PH_ZEROS) {
+    zerosDurMs = randomDuration(MAIN_ZEROS_MIN_MS, MAIN_ZEROS_MAX_MS);
+  }
+}
+
+static void resetAnimation() {
   phaseRepeats = 0;
-  mainPhase = MAIN_PH_CROSSES; // смена режима и сброс начинают с крестов
-  glitchFrame = 0;
+  // смена режима и сброс начинают с длинных крестов, длительность - новый рандом
+  enterMainPhase(MAIN_PH_CROSSES_LONG);
   textTimer = millis();
   textCol = 0;
   textPos = 0;
-  frameShown = false; // первый service() нарисует и покажет кадр
   blinkOn = false;
   Display::copy(Display::buff, zeros); // текст начинается с чистого экрана
   if (mode == MODE_TEXT) {
@@ -193,58 +216,96 @@ void begin() {
 void service() {
   switch (mode) {
     case MODE_MAIN: {
-      uint32_t elapsed = millis() - phaseStart;
+      uint32_t now = millis();
+      uint32_t elapsed = now - phaseStart;
       switch (mainPhase) {
-        case MAIN_PH_CROSSES: // основная фаза: статичный кадр, ждем таймера
+        case MAIN_PH_CROSSES_LONG: // длинные кресты: статичный кадр, длительность случайная
           if (!frameShown) {
             frameShown = true;
             showFrame(crosses);
           }
-          if (elapsed >= animMs(MAIN_CROSSES_MS)) {
-            mainPhase = MAIN_PH_GLITCH_OUT;
-            glitchFrame = 0;
-            phaseStart = millis();
+          if (elapsed >= animMs(crossesDurMs)) {
+            enterMainPhase(MAIN_PH_BLANK_SHORT);
           }
           break;
 
-        case MAIN_PH_GLITCH_OUT: // рваный переход кресты -> нули
-          // Сначала таймер шага, выход из фазы внутри него: каждый глитч-кадр,
-          // включая четвертый, держится полный шаг, а не один проход loop (A50)
-          if (elapsed >= animMs(MAIN_GLITCH_FRAME_MS)) {
-            phaseStart = millis();
-            if (glitchFrame >= MAIN_GLITCH_FRAMES) {
-              mainPhase = MAIN_PH_ZEROS;
-              frameShown = false; // кадр нулей нарисует ветка ZEROS
-            } else {
-              glitchFrame++;
-              renderGlitchFrame(crosses, zeros);
-            }
-          }
-          break;
-
-        case MAIN_PH_ZEROS: // короткая фаза пустого экрана
+        case MAIN_PH_BLANK_SHORT: // блэк-аут после длинных крестов
           if (!frameShown) {
             frameShown = true;
             showFrame(zeros);
           }
-          if (elapsed >= animMs(MAIN_ZEROS_MS)) {
-            mainPhase = MAIN_PH_GLITCH_IN;
-            glitchFrame = 0;
-            phaseStart = millis();
+          if (elapsed >= animMs(MAIN_BLANK_SHORT_MS)) {
+            enterMainPhase(MAIN_PH_CROSSES_SECOND);
           }
           break;
 
-        case MAIN_PH_GLITCH_IN: // рваный переход нули -> кресты
-          // Таймер шага первым, выход из фазы внутри него (A50, симметрично GLITCH_OUT)
-          if (elapsed >= animMs(MAIN_GLITCH_FRAME_MS)) {
-            phaseStart = millis();
-            if (glitchFrame >= MAIN_GLITCH_FRAMES) {
-              mainPhase = MAIN_PH_CROSSES;
-              frameShown = false; // кадр крестов нарисует ветка CROSSES
-            } else {
-              glitchFrame++;
-              renderGlitchFrame(zeros, crosses);
-            }
+        case MAIN_PH_CROSSES_SECOND: // повтор крестов перед полосами
+          if (!frameShown) {
+            frameShown = true;
+            showFrame(crosses);
+          }
+          if (elapsed >= animMs(MAIN_CROSSES_SECOND_MS)) {
+            enterMainPhase(MAIN_PH_STRIPES_CROSSES);
+          }
+          break;
+
+        case MAIN_PH_STRIPES_CROSSES: // полосы поверх крестов: живой глитч
+          // За один service() не более одного кадра: первый кадр фазы или
+          // очередная перегенерация по таймеру шага, но не обе сразу.
+          if (!frameShown) {
+            frameShown = true;
+            stripesTimer = now;
+            renderStripesFrame(crosses);
+          } else if (now - stripesTimer >= animMs(MAIN_STRIPES_STEP_MS)) {
+            stripesTimer = now;
+            renderStripesFrame(crosses);
+          }
+          if (elapsed >= animMs(MAIN_STRIPES_MS)) {
+            enterMainPhase(MAIN_PH_BLANK_AFTER_CROSSES);
+          }
+          break;
+
+        case MAIN_PH_BLANK_AFTER_CROSSES: // блэк-аут после полос на крестах
+          if (!frameShown) {
+            frameShown = true;
+            showFrame(zeros);
+          }
+          if (elapsed >= animMs(MAIN_BLANK_LONG_MS)) {
+            enterMainPhase(MAIN_PH_ZEROS);
+          }
+          break;
+
+        case MAIN_PH_ZEROS: // нули: кадр circles (круги-нолики), длительность случайная
+          if (!frameShown) {
+            frameShown = true;
+            showFrame(circles);
+          }
+          if (elapsed >= animMs(zerosDurMs)) {
+            enterMainPhase(MAIN_PH_STRIPES_ZEROS);
+          }
+          break;
+
+        case MAIN_PH_STRIPES_ZEROS: // полосы поверх нулей: живой глитч
+          if (!frameShown) {
+            frameShown = true;
+            stripesTimer = now;
+            renderStripesFrame(circles);
+          } else if (now - stripesTimer >= animMs(MAIN_STRIPES_STEP_MS)) {
+            stripesTimer = now;
+            renderStripesFrame(circles);
+          }
+          if (elapsed >= animMs(MAIN_STRIPES_MS)) {
+            enterMainPhase(MAIN_PH_BLANK_AFTER_ZEROS);
+          }
+          break;
+
+        case MAIN_PH_BLANK_AFTER_ZEROS: // блэк-аут, затем новый цикл с новых крестов
+          if (!frameShown) {
+            frameShown = true;
+            showFrame(zeros);
+          }
+          if (elapsed >= animMs(MAIN_BLANK_LONG_MS)) {
+            enterMainPhase(MAIN_PH_CROSSES_LONG);
           }
           break;
       }
