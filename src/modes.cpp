@@ -13,6 +13,10 @@
 
 namespace Modes {
 
+// Сдвиг глифа вниз не должен выводить строки глифа за пределы матрицы.
+static_assert(FONT_VERTICAL_OFFSET >= 0 && FONT_VERTICAL_OFFSET <= MATRIX_ROWS - FONT_ROWS,
+              "FONT_VERTICAL_OFFSET смещает глиф за пределы матрицы");
+
 // Таблица картинок для листания и веб-выбора.
 // Порядок соответствует листанию по ASCII-кодам из 1.6,
 // invaders2 и invaders3 возвращены в строй сразу после invaders.
@@ -373,9 +377,19 @@ void service() {
         }
       }
       Display::shift();
+      // Вывод очередной колонки глифа в правый край буфера. Жирность
+      // (FONT_BOLD) и вертикальный сдвиг (FONT_VERTICAL_OFFSET) действуют
+      // только на бегущую строку: статичные кадры emoticons нарисованы под
+      // полную высоту матрицы и рендером глифов не проходят.
+      uint8_t prevBold = 0; // жирный байт строки глифа выше: для утолщения вниз
       for (int i = 0; i < FONT_ROWS; i++) {
         uint8_t let = getFont(text[textPos], i);
-        Display::buff[i][2] |= 0b00000001 & (let >> textCol);
+        if (FONT_BOLD) {
+          uint8_t bold = let | (let << 1); // горизонтальная жирность: штрих утолщается вправо
+          let = bold | prevBold;           // вертикальная жирность: штрих строки выше продлевается вниз
+          prevBold = bold;
+        }
+        Display::buff[i + FONT_VERTICAL_OFFSET][2] |= 0b00000001 & (let >> textCol);
       }
       textCol++;
       Display::present(); // шаг строки сформирован: отдаем кадр на показ
