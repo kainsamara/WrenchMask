@@ -100,7 +100,6 @@ enum MainPhase : uint8_t {
 static MainPhase mainPhase = MAIN_PH_CROSSES_LONG; // текущая фаза главной анимации
 static uint32_t crossesDurMs = MAIN_CROSSES_MIN_MS; // случайная длительность крестов, базовые мс
 static uint32_t zerosDurMs = MAIN_ZEROS_MIN_MS;     // случайная длительность нулей, базовые мс
-static uint32_t stripesTimer = 0; // время последней перегенерации полос
 static uint32_t textTimer = 0;    // время последнего шага бегущей строки
 static uint8_t textCol = 0;       // номер выводимого пикселя глифа
 static uint16_t textPos = 0;      // позиция символа во фразе
@@ -131,17 +130,27 @@ static void showFrame(const uint8_t (*src)[MATRIX_BYTES]) {
 }
 
 // Кадр с полосами поверх базового: копия базового кадра, поверх которой
-// случайно выбранные строки залиты целиком (все 24 колонки, 0xFF на байт).
-// Вероятность попадания каждой строки MAIN_STRIPE_CHANCE_PERCENT,
-// набор залитых строк перегенерируется по таймеру фазы - живой глитч.
-// esp_random() - аппаратный RNG ESP32, каждый набор строк свой.
+// побитовым OR наложены случайные горизонтальные линии. Кадр генерируется
+// ОДИН раз при входе в фазу полос и висит всю MAIN_STRIPES_MS без
+// перегенерации (уточнение пользователя: линии одним кадром).
+// Каждая линия занимает одну строку (толщина в один светодиод), длина
+// случайная в [MAIN_STRIPE_MIN_LEN, MAIN_STRIPE_MAX_LEN], стартовая колонка
+// выбирается так, чтобы линия целиком влезала в экран. Линии в одной строке
+// могут перекрываться - OR сводит их в одну длинную. Кресты/нули под линиями
+// продолжают гореть. esp_random() - аппаратный RNG ESP32, набор линий
+// каждый цикл свой.
 static void renderStripesFrame(const uint8_t (*base)[MATRIX_BYTES]) {
+  const int cols = MATRIX_BYTES * 8; // 24 колонки
   Display::copy(Display::buff, base);
-  for (int i = 0; i < MATRIX_ROWS; i++) {
-    if (esp_random() % 100 < MAIN_STRIPE_CHANCE_PERCENT) {
-      for (int j = 0; j < MATRIX_BYTES; j++) {
-        Display::buff[i][j] = 0xFF;
-      }
+  const uint8_t lines = MAIN_STRIPE_MIN_LINES +
+      esp_random() % (MAIN_STRIPE_MAX_LINES - MAIN_STRIPE_MIN_LINES + 1);
+  for (uint8_t l = 0; l < lines; l++) {
+    const int row = esp_random() % MATRIX_ROWS;
+    const int len = MAIN_STRIPE_MIN_LEN +
+        esp_random() % (MAIN_STRIPE_MAX_LEN - MAIN_STRIPE_MIN_LEN + 1);
+    const int start = esp_random() % (cols - len + 1); // конец линии не выходит за экран
+    for (int c = start; c < start + len; c++) {
+      Display::buff[row][c >> 3] |= (uint8_t)(1 << (c & 7));
     }
   }
   Display::present();
@@ -249,15 +258,9 @@ void service() {
           }
           break;
 
-        case MAIN_PH_STRIPES_CROSSES: // полосы поверх крестов: живой глитч
-          // За один service() не более одного кадра: первый кадр фазы или
-          // очередная перегенерация по таймеру шага, но не обе сразу.
+        case MAIN_PH_STRIPES_CROSSES: // полосы поверх крестов: один кадр на всю фазу
           if (!frameShown) {
             frameShown = true;
-            stripesTimer = now;
-            renderStripesFrame(crosses);
-          } else if (now - stripesTimer >= animMs(MAIN_STRIPES_STEP_MS)) {
-            stripesTimer = now;
             renderStripesFrame(crosses);
           }
           if (elapsed >= animMs(MAIN_STRIPES_MS)) {
@@ -285,13 +288,9 @@ void service() {
           }
           break;
 
-        case MAIN_PH_STRIPES_ZEROS: // полосы поверх нулей: живой глитч
+        case MAIN_PH_STRIPES_ZEROS: // полосы поверх нулей: один кадр на всю фазу
           if (!frameShown) {
             frameShown = true;
-            stripesTimer = now;
-            renderStripesFrame(circles);
-          } else if (now - stripesTimer >= animMs(MAIN_STRIPES_STEP_MS)) {
-            stripesTimer = now;
             renderStripesFrame(circles);
           }
           if (elapsed >= animMs(MAIN_STRIPES_MS)) {
