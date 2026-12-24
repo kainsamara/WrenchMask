@@ -170,8 +170,10 @@ const uint8_t fontHEX[][8] = {
 };
 
 // Интерпретатор кода символа по ASCII в его номер в массиве fontHEX.
-// Формула индексации перенесена из 1.6 без изменений.
+// Формула индексации перенесена из 1.6. Код вне таблицы дает пустой глиф.
 inline uint8_t getFont(uint8_t font, uint8_t row) {
   font = font - '0' + 16; // перевод кода символа из ASCII в номер по нумерации массива
+  static const uint16_t FONT_COUNT = sizeof(fontHEX) / sizeof(fontHEX[0]);
+  if (font >= FONT_COUNT || row >= sizeof(fontHEX[0])) return 0; // вне таблицы: пустой глиф
   return fontHEX[font][row];
 }

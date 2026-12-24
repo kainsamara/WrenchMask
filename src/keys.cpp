@@ -1,6 +1,9 @@
 #include "keys.h"
+#include "config.h"
 
-// Класс Keys перенесен из Wrench Mask 1.6 без изменения логики.
+// Класс Keys перенесен из Wrench Mask 1.6. Отличия от 1.6: перед чтением
+// сенсоров драйв-пин выдерживается KEY_SETTLE_US, а состояние кнопки
+// принимается только после стабильности KEY_DEBOUNCE_MS (антидребезг).
 
 Keys::Keys(uint8_t pin1KB, uint8_t pin2KB, uint8_t pin3KB, uint8_t pin4KB, uint8_t pin5KB, uint8_t pin6KB) {
     _pinsKB[0] = pin1KB;
@@ -25,8 +28,18 @@ void Keys::begin(uint32_t timeHold) {
 
 void Keys::read() {                     // считывание состояния кнопки
     _state = false;
-    // определяем номер кнопки нажатой в данный момент времени
+    // определяем номер кнопки нажатой в данный момент времени (сырое чтение)
     _findPressKeyNow();
+    // антидребезг: сырое состояние фиксируем как достоверное,
+    // только если оно не менялось KEY_DEBOUNCE_MS подряд
+    if (_numberKeyNow != _rawKey) {
+        _rawKey = _numberKeyNow;
+        _msRawStable = millis();
+    }
+    if (millis() - _msRawStable >= KEY_DEBOUNCE_MS) {
+        _stableKey = _rawKey;
+    }
+    _numberKeyNow = _stableKey;
     if (_numberKeyNow != 255 && _numberKeyNow != _numberKeyWas) {
         // определяем номер кнопки нажатой в данный момент времени
         getNum =  _massNumberKey[_massItem][_numberKeyNow];
@@ -60,8 +73,9 @@ bool Keys::isHold() const {             // определение зажатой
 // определяем номер кнопки нажатой в данный момент времени
 void Keys::_findPressKeyNow() {
     _numberKeyNow = 255;
-    // устанавливаем состояние вывода 0 "LOW"
+    // устанавливаем состояние вывода 0 "LOW" и даем уровню устояться
     digitalWrite(_pinsKB[0], LOW);
+    delayMicroseconds(KEY_SETTLE_US);
     if (!digitalRead(_pinsKB[1])) {     // проверяем состояние вывода 1
       _numberKeyNow = 1;
     }

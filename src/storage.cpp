@@ -5,9 +5,19 @@
 namespace Storage {
 
 static Preferences prefs;
+static int16_t savedMode = -1; // режим, последний раз записанный или прочитанный из NVS
+
+// Лог неудачной записи в NVS: имя ключа без секретных значений.
+static void logPutFail(const char* key) {
+  Serial.print("NVS: не удалось записать ");
+  Serial.println(key);
+}
 
 void begin() {
-  prefs.begin(NVS_NAMESPACE, false);
+  if (!prefs.begin(NVS_NAMESPACE, false)) {
+    Serial.print("NVS: не удалось открыть пространство ");
+    Serial.println(NVS_NAMESPACE);
+  }
 }
 
 String getApPass() {
@@ -17,7 +27,7 @@ String getApPass() {
 }
 
 void setApPass(const String& pass) {
-  prefs.putString(NVS_KEY_APASS, pass);
+  if (prefs.putString(NVS_KEY_APASS, pass) == 0) logPutFail(NVS_KEY_APASS);
 }
 
 String getText() {
@@ -27,23 +37,31 @@ String getText() {
 }
 
 void setText(const String& text) {
-  prefs.putString(NVS_KEY_TEXT, text);
+  if (prefs.putString(NVS_KEY_TEXT, text) == 0) logPutFail(NVS_KEY_TEXT);
 }
 
 uint8_t getMode() {
-  return prefs.getUChar(NVS_KEY_MODE, 0);
+  uint8_t m = prefs.getUChar(NVS_KEY_MODE, 0);
+  savedMode = m; // кэш соответствует тому, что лежит в NVS
+  return m;
 }
 
 uint8_t getPic() {
   return prefs.getUChar(NVS_KEY_PIC, 0);
 }
 
+// Режим пишется только при изменении: меньше износа флеш и записей в NVS.
 void setMode(uint8_t mode) {
-  prefs.putUChar(NVS_KEY_MODE, mode);
+  if ((int16_t)mode == savedMode) return;
+  if (prefs.putUChar(NVS_KEY_MODE, mode) == 0) {
+    logPutFail(NVS_KEY_MODE);
+    return;
+  }
+  savedMode = mode;
 }
 
 void setPic(uint8_t pic) {
-  prefs.putUChar(NVS_KEY_PIC, pic);
+  if (prefs.putUChar(NVS_KEY_PIC, pic) == 0) logPutFail(NVS_KEY_PIC);
 }
 
 String getHistory() {
@@ -84,7 +102,7 @@ void pushHistory(const String& text) {
     result += '\n';
     result += out;
   }
-  prefs.putString(NVS_KEY_HISTORY, result);
+  if (prefs.putString(NVS_KEY_HISTORY, result) == 0) logPutFail(NVS_KEY_HISTORY);
 }
 
 } // namespace Storage

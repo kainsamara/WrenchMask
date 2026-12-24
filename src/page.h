@@ -11,7 +11,7 @@ static const char PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WrenchMask 2.0</title>
 <style>
-:root{--bg:#0F172A;--card:#1B2336;--fg:#F8FAFC;--muted:#94A3B8;--bd:#334155;--ac:#22C55E;--acd:#166534;--err:#EF4444}
+:root{color-scheme:dark;--bg:#0F172A;--card:#1B2336;--fg:#F8FAFC;--muted:#94A3B8;--bd:#334155;--ac:#22C55E;--acd:#166534;--err:#EF4444}
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:0 14px 32px;max-width:640px;margin:0 auto}
 header{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:18px 2px 10px;flex-wrap:wrap}
@@ -46,7 +46,7 @@ button:active{background:#1E2C44}
 .hint{color:var(--muted);font-size:.8rem;margin-top:8px}
 #msg{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;max-width:92%;background:#223049;border:1px solid var(--bd);border-radius:10px;padding:10px 16px;display:none;font-size:.9rem;z-index:5}
 #msg.ok{border-color:var(--ac);color:var(--ac)}
-#msg.err{border-color:var(--err);color:var(--err)}
+#msg.err{border-color:var(--err);color:#F87171}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -68,11 +68,11 @@ button:active{background:#1E2C44}
 
 <section>
 <h2>Своя фраза</h2>
-<div class="row">
-<input id="phrase" maxlength="69" placeholder="Текст для бегущей строки" aria-label="Текст для бегущей строки">
-<button class="primary" id="send">Запустить</button>
-</div>
-<div class="hint">Кириллица и латиница, до 69 байт. Фраза сохранится в списке ниже.</div>
+<form id="textform" class="row">
+<input id="phrase" placeholder="Текст для бегущей строки" aria-label="Текст для бегущей строки">
+<button class="primary" id="send" type="submit">Запустить</button>
+</form>
+<div class="hint" id="texthint"></div>
 </section>
 
 <section>
@@ -84,18 +84,18 @@ button:active{background:#1E2C44}
 <h2>Настройки</h2>
 <div class="setrow"><span>Сеть</span><b id="ssid"></b></div>
 <div class="setrow"><span>Напряжение АКБ</span><b id="vbat2"></b></div>
-<div class="row">
-<input id="pass" type="password" maxlength="63" placeholder="Новый пароль Wi-Fi" aria-label="Новый пароль Wi-Fi">
-<button id="setpass">Сменить</button>
-</div>
-<div class="hint">От 8 до 63 символов. После смены пароля переподключитесь к сети вручную.</div>
+<form id="passform" class="row">
+<input id="pass" type="password" autocomplete="new-password" placeholder="Новый пароль Wi-Fi" aria-label="Новый пароль Wi-Fi">
+<button id="setpass" type="submit">Сменить</button>
+</form>
+<div class="hint" id="passhint"></div>
 </section>
 
 <div id="msg" role="status"></div>
 
 <script>
 "use strict";
-var MAXBYTES=69,PASSMIN=8,PASSMAX=63,VLOW=2.7,POLLMS=5000,PICMODE=10;
+var LIM={maxlen:69,passmin:8,passmax:63,picmode:10,vlow:2.7},POLLMS=5000;
 var MODES=[
 [0,"Главная","кресты и круги"],[1,"Строка","бегущий текст"],
 [2,"Мимими","мигание линий"],[3,"Миг","короткая вспышка"],
@@ -111,7 +111,7 @@ function buildModes(){
   var g=$("modes");g.innerHTML="";
   MODES.forEach(function(m){
     var b=document.createElement("button");
-    b.className="mbtn";b.dataset.id=m[0];
+    b.className="mbtn";b.dataset.id=m[0];b.setAttribute("aria-pressed","false");
     b.innerHTML="<b>"+m[1]+"</b><span>"+m[2]+"</span>";
     b.addEventListener("click",function(){
       post("/api/mode",{id:m[0]}).then(function(r){if(!r.ok)showMsg(r.error,false);loadState()}).catch(function(){showMsg("Нет связи с маской",false)});
@@ -119,15 +119,29 @@ function buildModes(){
     g.appendChild(b);
   });
 }
+// Лимиты ввода из LIM: длины полей и тексты подсказок. Вызывается на старте
+// (дефолты) и из applyState после каждого опроса /api/state.
+function applyLimits(){
+  $("phrase").maxLength=LIM.maxlen;
+  $("pass").maxLength=LIM.passmax;
+  $("texthint").textContent="Кириллица и латиница, до "+LIM.maxlen+" байт. Фраза сохранится в списке ниже.";
+  $("passhint").textContent="От "+LIM.passmin+" до "+LIM.passmax+" символов. После смены пароля переподключитесь к сети вручную.";
+}
 function applyState(s){
+  ["maxlen","passmin","passmax","picmode","vlow"].forEach(function(k){if(typeof s[k]==="number")LIM[k]=s[k]});
+  applyLimits();
   var bs=document.querySelectorAll(".mbtn");
-  bs.forEach(function(b){b.classList.toggle("sel",+b.dataset.id===s.mode)});
-  $("picrow").hidden=s.mode!==PICMODE;
+  bs.forEach(function(b){
+    var on=+b.dataset.id===s.mode;
+    b.classList.toggle("sel",on);
+    b.setAttribute("aria-pressed",on?"true":"false");
+  });
+  $("picrow").hidden=s.mode!==LIM.picmode;
   $("picname").textContent=s.picname||"";
   $("ssid").textContent=s.ssid;
   var v=s.vbat.toFixed(2)+" В";
   $("vbat").textContent=v;
-  $("vbat").classList.toggle("low",s.vbat>0&&s.vbat<VLOW);
+  $("vbat").classList.toggle("low",s.vbat>0&&s.vbat<LIM.vlow);
   $("vbat2").textContent=v;
 }
 function loadState(){
@@ -147,27 +161,30 @@ function loadHistory(){
   }).catch(function(){});
 }
 function sendText(t){
-  if(bytes(t)>MAXBYTES){showMsg("Фраза длиннее "+MAXBYTES+" байт",false);return}
+  if(bytes(t)>LIM.maxlen){showMsg("Фраза длиннее "+LIM.maxlen+" байт",false);return}
   post("/api/text",{text:t}).then(function(r){
     if(r.ok){showMsg("Запущено",true);loadHistory()}else showMsg(r.error,false);
   }).catch(function(){showMsg("Нет связи с маской",false)});
 }
-$("send").addEventListener("click",function(){
+$("textform").addEventListener("submit",function(e){
+  e.preventDefault();
   var v=$("phrase").value.trim();
   if(!v){showMsg("Введите фразу",false);return}
   sendText(v);
 });
-$("prevpic").addEventListener("click",function(){post("/api/mode",{id:PICMODE,pic:"prev"}).then(loadState)});
-$("nextpic").addEventListener("click",function(){post("/api/mode",{id:PICMODE,pic:"next"}).then(loadState)});
-$("setpass").addEventListener("click",function(){
+$("prevpic").addEventListener("click",function(){post("/api/mode",{id:LIM.picmode,pic:"prev"}).then(loadState)});
+$("nextpic").addEventListener("click",function(){post("/api/mode",{id:LIM.picmode,pic:"next"}).then(loadState)});
+$("passform").addEventListener("submit",function(e){
+  e.preventDefault();
   var p=$("pass").value;
-  if(p.length<PASSMIN||p.length>PASSMAX){showMsg("Пароль от "+PASSMIN+" до "+PASSMAX+" символов",false);return}
+  if(p.length<LIM.passmin||p.length>LIM.passmax){showMsg("Пароль от "+LIM.passmin+" до "+LIM.passmax+" символов",false);return}
   post("/api/password",{pass:p}).then(function(r){
     if(r.ok){showMsg("Пароль изменен, переподключитесь",true);$("pass").value=""}
     else showMsg(r.error,false);
   }).catch(function(){showMsg("Нет связи с маской",false)});
 });
 buildModes();
+applyLimits();
 loadState();
 loadHistory();
 setInterval(loadState,POLLMS);

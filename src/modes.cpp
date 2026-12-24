@@ -72,7 +72,7 @@ static const char* const modeNames[MODE_COUNT] = {
 
 // ----- состояние режимов -----
 static uint8_t mode = MODE_MAIN;     // текущий режим
-static uint8_t lastMode = MODE_MAIN; // режим до временной анимации
+static uint8_t baseMode = MODE_MAIN; // постоянный режим: возврат после временных анимаций
 static uint8_t picIndex = 0;         // индекс картинки в таблице
 static char text[TEXT_BUFFER_SIZE];  // фраза бегущей строки
 
@@ -83,6 +83,13 @@ static uint8_t mainShifts = 0;    // счетчик сдвигов в фазе 1
 static uint32_t textTimer = 0;    // время последнего шага бегущей строки
 static uint8_t textCol = 0;       // номер выводимого пикселя глифа
 static uint16_t textPos = 0;      // позиция символа во фразе
+
+// Временные режимы: анимации с автовозвратом в постоянный режим.
+// Они не пишутся в NVS и не становятся baseMode, поэтому зацикливание
+// (возврат временного режима в самого себя) исключено.
+static bool isTemporaryMode(uint8_t m) {
+  return m == MODE_MIMIMI || m == MODE_MIMIMIG || m == MODE_LOWBATT;
+}
 
 static void resetAnimation() {
   phaseStart = millis();
@@ -95,17 +102,16 @@ static void resetAnimation() {
   Display::copy(Display::buff, zeros);
 }
 
+// Сохранение состояния в NVS. Вызывается только для постоянных режимов.
 static void saveState() {
   Storage::setMode(mode);
   Storage::setPic(picIndex);
 }
 
-// Завершение временной анимации: возврат в прежний режим.
-// В отличие от setMode, не затирает lastMode текущим временным режимом.
+// Завершение временной анимации: возврат в постоянный режим без записи NVS.
 static void finishAnimation() {
-  mode = (lastMode == MODE_LOWBATT) ? MODE_MAIN : lastMode;
+  mode = baseMode;
   resetAnimation();
-  saveState();
 }
 
 void begin() {
@@ -114,8 +120,9 @@ void begin() {
   picIndex = Storage::getPic();
   if (picIndex >= PIC_COUNT) picIndex = 0;
   mode = Storage::getMode();
-  if (mode >= MODE_COUNT) mode = MODE_MAIN;
-  lastMode = mode;
+  // временной или некорректный режим не восстанавливаем
+  if (mode >= MODE_COUNT || isTemporaryMode(mode)) mode = MODE_MAIN;
+  baseMode = mode;
   resetAnimation();
 }
 
@@ -164,7 +171,8 @@ void service() {
       if (millis() - textTimer >= TEXT_STEP_MS) {
         textTimer = millis();
         // пропуск старшего байта кириллицы UTF-8 (ценой буквы ё, как в 1.6)
-        if ((uint8_t)text[textPos] == 208 || (uint8_t)text[textPos] == 209) {
+        if ((uint8_t)text[textPos] == UTF8_CYR_LEAD_1 ||
+            (uint8_t)text[textPos] == UTF8_CYR_LEAD_2) {
           textPos++;
           if (text[textPos] == 0) textPos = 0;
         }
@@ -260,10 +268,12 @@ void service() {
 
 void setMode(uint8_t newMode) {
   if (newMode >= MODE_COUNT) newMode = MODE_MAIN;
-  if (newMode != mode) lastMode = mode;
   mode = newMode;
+  if (!isTemporaryMode(newMode)) {
+    baseMode = newMode; // постоянный режим запоминается и пишется в NVS
+    saveState();
+  }
   resetAnimation();
-  saveState();
 }
 
 uint8_t getMode() {
@@ -285,6 +295,10 @@ uint8_t getPic() {
   return picIndex;
 }
 
+uint8_t getPicCount() {
+  return PIC_COUNT;
+}
+
 const char* getPicName() {
   return picTable[picIndex].name;
 }
@@ -300,7 +314,7 @@ void prevPic() {
 }
 
 // Листание кнопками, как nextmode/prevmode из 1.6: ходит по картинкам.
-// Если текущий режим не картинка, запоминает его и открывает последнюю выбранную.
+// Если текущий режим не картинка, открывает последнюю выбранную картинку.
 void nextMode() {
   if (mode != MODE_PIC) setMode(MODE_PIC);
   else nextPic();
@@ -324,8 +338,7 @@ const char* getText() {
 
 void triggerLowBatt() {
   if (mode == MODE_LOWBATT) return;
-  lastMode = mode;
-  mode = MODE_LOWBATT;
+  mode = MODE_LOWBATT; // baseMode не трогаем: возврат в постоянный режим
   resetAnimation();
 }
 

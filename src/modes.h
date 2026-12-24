@@ -28,6 +28,7 @@ uint8_t getMode();
 const char* getModeName();
 void setPic(uint8_t pic);   // выбор картинки для MODE_PIC с сохранением
 uint8_t getPic();
+uint8_t getPicCount();      // число картинок в таблице
 const char* getPicName();
 void nextPic();             // следующая картинка
 void prevPic();             // предыдущая картинка

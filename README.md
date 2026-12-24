@@ -33,7 +33,6 @@
 ## Сборка и загрузка
 
 ```
-cd firmware
 pio run                # сборка
 pio run -t upload      # прошивка платы
 pio device monitor     # просмотр логов
@@ -56,8 +55,9 @@ pio device monitor     # просмотр логов
 длинные - строку, вопрос, сердца и листание картинок. Разряд АКБ (порог 2.7 В
 на ячейку) вызывает мигание значком батареи с возвратом в прежний режим.
 
-## Структура firmware/
+## Структура репозитория
 
+- platformio.ini - конфигурация сборки PlatformIO (espressif32, esp32-c3-devkitm-1)
 - include/config.h - все константы: пины, тайминги, пороги, ключи NVS
 - src/main.cpp - связка модулей, батарея
 - src/display.* - буфер матрицы, draw/copy/shift из 1.6
@@ -66,11 +66,11 @@ pio device monitor     # просмотр логов
 - src/modes.* - режимы и анимации на millis()
 - src/storage.* - настройки в NVS (Preferences)
 - src/webui.* + src/page.h - точка доступа, API и веб-страница
+- 1.6/ - прошивка версии 1.6 (AVR + Bluetooth HC-05), исторические схемы
 
 API: GET /api/state, POST /api/mode, POST /api/text, GET /api/history,
 POST /api/password. JSON собирается вручную, без ArduinoJson.
 
 ## Лицензия
 
-MIT, см. [LICENSE](LICENSE). Прошивка 1.6 в папке 1.6/ распространяется
-по своей исходной лицензии.
+MIT, см. [LICENSE](LICENSE).

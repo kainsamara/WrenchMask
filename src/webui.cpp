@@ -12,6 +12,7 @@ namespace WebUi {
 
 static WebServer server(WEB_PORT);
 static float batteryVoltage = 0.0;
+static uint32_t apRestartAt = 0; // время отложенного перезапуска AP, 0 - не запланирован
 
 // Экранирование символов для вставки строки в JSON.
 static String jsonEscape(const String& s) {
@@ -31,14 +32,71 @@ static String jsonEscape(const String& s) {
   return out;
 }
 
-// Обрезка строки до maxBytes байт без разрыва многобайтового символа UTF-8.
+// Обрезка строки до maxBytes байт по границе целых UTF-8 символов.
+// Символ, не влезающий целиком, отбрасывается вместе со своими байтами:
+// валидные завершающие байты не стираются и каскада обрезок не возникает.
 static String cutUtf8(const String& s, size_t maxBytes) {
   if (s.length() <= maxBytes) return s;
-  String out = s.substring(0, maxBytes);
-  while (out.length() > 0 && (uint8_t)out[out.length() - 1] >= 0x80) {
-    out.remove(out.length() - 1);
+  size_t cut = 0; // конец последнего полного символа в пределах лимита
+  size_t i = 0;
+  while (i < s.length()) {
+    uint8_t c = (uint8_t)s[i];
+    size_t len = 1;
+    if (c >= 0xF0) len = 4;
+    else if (c >= 0xE0) len = 3;
+    else if (c >= 0xC0) len = 2;
+    // обрыв последовательности (байты 0x80-0xBF) считаем однобайтовым мусором
+    if (i + len > s.length() || i + len > maxBytes) break;
+    i += len;
+    cut = i;
+  }
+  return s.substring(0, cut);
+}
+
+// Замена управляющих байтов (< 0x20) пробелами: перевод строки и прочий
+// мусор не должны резать историю и рендериться шрифтом.
+static String sanitizeText(const String& in) {
+  String out;
+  out.reserve(in.length());
+  for (size_t i = 0; i < in.length(); i++) {
+    out += ((uint8_t)in[i] < 0x20) ? ' ' : in[i];
   }
   return out;
+}
+
+// Строка состоит только из цифр и не длиннее 4 знаков (разбор числовых id).
+static bool isDigits(const String& s) {
+  if (s.length() == 0 || s.length() > 4) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    if (!isdigit((unsigned char)s[i])) return false;
+  }
+  return true;
+}
+
+// Проверка Origin на POST-запросах: при наличии заголовка он должен
+// указывать на адрес маски. Отсутствие заголовка не блокирует (curl, интеграции).
+static bool originAllowed() {
+  if (!server.hasHeader("Origin")) return true;
+  String origin = server.header("Origin");
+  origin.toLowerCase();
+  String expected = "http://" + WiFi.softAPIP().toString();
+  return origin == expected;
+}
+
+// Общие проверки POST: Origin и размер тела.
+static bool postAllowed() {
+  if (!originAllowed()) {
+    server.send(403, "application/json", "{\"ok\":false,\"error\":\"Недопустимый Origin\"}");
+    return false;
+  }
+  if (server.hasHeader("Content-Length")) {
+    long len = server.header("Content-Length").toInt();
+    if (len > HTTP_MAX_BODY) {
+      server.send(413, "application/json", "{\"ok\":false,\"error\":\"Тело запроса слишком большое\"}");
+      return false;
+    }
+  }
+  return true;
 }
 
 static void sendOk(bool ok, const char* error = "") {
@@ -68,13 +126,32 @@ static void handleState() {
   s += String(batteryVoltage, VBAT_DECIMALS);
   s += ",\"ssid\":\"";
   s += AP_SSID;
-  s += "\"}";
+  // лимиты для страницы: единый источник значений вместо дублей в JS
+  s += "\",\"maxlen\":";
+  s += String(TEXT_BUFFER_SIZE - 1);
+  s += ",\"passmin\":";
+  s += String(AP_PASS_MIN);
+  s += ",\"passmax\":";
+  s += String(AP_PASS_MAX);
+  s += ",\"histsize\":";
+  s += String(HISTORY_MAX);
+  s += ",\"picmode\":";
+  s += String(MODE_PIC);
+  s += ",\"vlow\":";
+  s += String(VBAT_LOW_V, 1);
+  s += "}";
   server.send(200, "application/json", s);
 }
 
 static void handleMode() {
-  long id = server.arg("id").toInt();
-  if (id < 0 || id >= MODE_COUNT) {
+  if (!postAllowed()) return;
+  String idStr = server.arg("id");
+  if (!isDigits(idStr)) {
+    sendOk(false, "Некорректный идентификатор режима");
+    return;
+  }
+  long id = idStr.toInt();
+  if (id >= MODE_COUNT) {
     sendOk(false, "Недопустимый режим");
     return;
   }
@@ -85,8 +162,16 @@ static void handleMode() {
     } else if (pic == "prev") {
       Modes::prevPic();
     } else {
+      if (!isDigits(pic)) {
+        sendOk(false, "Некорректный индекс картинки");
+        return;
+      }
       long p = pic.toInt();
-      if (p >= 0) Modes::setPic((uint8_t)p);
+      if (p >= Modes::getPicCount()) {
+        sendOk(false, "Недопустимый индекс картинки");
+        return;
+      }
+      Modes::setPic((uint8_t)p);
     }
   } else {
     Modes::setMode((uint8_t)id);
@@ -95,7 +180,8 @@ static void handleMode() {
 }
 
 static void handleText() {
-  String text = server.arg("text");
+  if (!postAllowed()) return;
+  String text = sanitizeText(server.arg("text"));
   text.trim();
   if (text.length() == 0) {
     sendOk(false, "Пустая фраза");
@@ -130,6 +216,7 @@ static void handleHistory() {
 }
 
 static void handlePassword() {
+  if (!postAllowed()) return;
   String pass = server.arg("pass");
   if (pass.length() < AP_PASS_MIN || pass.length() > AP_PASS_MAX) {
     sendOk(false, "Пароль должен быть от 8 до 63 символов");
@@ -138,30 +225,47 @@ static void handlePassword() {
   for (size_t i = 0; i < pass.length(); i++) {
     uint8_t c = (uint8_t)pass[i];
     if (c < AP_PASS_CHAR_MIN || c > AP_PASS_CHAR_MAX) {
-      sendOk(false, "Только латинские символы и цифры без пробелов");
+      sendOk(false, "Только печатные ASCII-символы");
       return;
     }
   }
   Storage::setApPass(pass);
-  // перезапуск точки доступа с новым паролем
-  WiFi.softAPdisconnect(true);
-  WiFi.softAP(AP_SSID, pass.c_str());
+  // перезапуск AP отложен: сначала клиенту уходит ответ о смене пароля.
+  // без softAPdisconnect: просто повторный softAP с новым паролем.
+  apRestartAt = millis() + AP_RESTART_DELAY_MS;
   sendOk(true);
+}
+
+// Страница отдается чанками: полная копия PAGE в оперативке не создается.
+static void sendPage() {
+  const size_t total = sizeof(PAGE) - 1; // без завершающего нуля
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  char chunk[HTTP_PAGE_CHUNK + 1];
+  for (size_t off = 0; off < total; off += HTTP_PAGE_CHUNK) {
+    size_t len = (total - off > HTTP_PAGE_CHUNK) ? HTTP_PAGE_CHUNK : (total - off);
+    memcpy(chunk, PAGE + off, len);
+    server.sendContent(chunk, len);
+  }
+  server.sendContent(""); // признак конца chunked-ответа
 }
 
 void begin(const String& apPass) {
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, apPass.c_str());
+  if (!WiFi.softAP(AP_SSID, apPass.c_str())) {
+    Serial.println("AP: не удалось запустить точку доступа");
+  }
   Serial.print("AP: ");
   Serial.print(AP_SSID);
-  Serial.print(" pass: ");
-  Serial.println(apPass);
-  Serial.print("IP: ");
+  Serial.print("  IP: ");
   Serial.println(WiFi.softAPIP());
 
-  server.on("/", HTTP_GET, []() {
-    server.send(200, "text/html", PAGE);
-  });
+  // без внутренней задержки в handleClient: loop не блокируется
+  server.enableDelay(false);
+  static const char* collectList[] = {"Content-Length", "Origin"};
+  server.collectHeaders(collectList, 2);
+
+  server.on("/", HTTP_GET, sendPage);
   server.on("/api/state", HTTP_GET, handleState);
   server.on("/api/mode", HTTP_POST, handleMode);
   server.on("/api/text", HTTP_POST, handleText);
@@ -174,6 +278,14 @@ void begin(const String& apPass) {
 }
 
 void handleClient() {
+  // отложенный перезапуск AP: ответ о смене пароля уже отправлен клиенту
+  if (apRestartAt != 0 && (int32_t)(millis() - apRestartAt) >= 0) {
+    apRestartAt = 0;
+    String pass = Storage::getApPass(); // пароль не печатается в Serial
+    if (!WiFi.softAP(AP_SSID, pass.c_str())) {
+      Serial.println("AP: не удалось применить новый пароль");
+    }
+  }
   server.handleClient();
 }
 
