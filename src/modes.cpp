@@ -84,18 +84,16 @@ static uint32_t phaseStart = 0;   // millis() старта текущей фаз
 static uint8_t phaseRepeats = 0;  // счетчик повторов временных анимаций
 
 // Фазы главной анимации по спецификации пользователя, строго по порядку:
-// длинные кресты -> блэк-аут -> повтор крестов -> полосы на крестах ->
-// блэк-аут -> нули -> полосы на нулях -> блэк-аут -> снова кресты.
-// Круги (кадр circles) пользователь называет нулями: это нолики в игре.
+// длинные кресты -> блэк-аут -> повтор крестов -> блэк-аут -> нули ->
+// блэк-аут -> снова кресты. Круги (кадр circles) пользователь называет
+// нулями: это нолики в игре.
 enum MainPhase : uint8_t {
   MAIN_PH_CROSSES_LONG,        // длинные кресты, длительность случайная
   MAIN_PH_BLANK_SHORT,         // короткий блэк-аут
   MAIN_PH_CROSSES_SECOND,      // повтор крестов
-  MAIN_PH_STRIPES_CROSSES,     // полосы поверх крестов
-  MAIN_PH_BLANK_AFTER_CROSSES, // блэк-аут после полос на крестах
+  MAIN_PH_BLANK_AFTER_CROSSES, // блэк-аут после повторных крестов
   MAIN_PH_ZEROS,               // нули (кадр circles), длительность случайная
-  MAIN_PH_STRIPES_ZEROS,       // полосы поверх нулей
-  MAIN_PH_BLANK_AFTER_ZEROS,   // блэк-аут после полос на нулях
+  MAIN_PH_BLANK_AFTER_ZEROS,   // блэк-аут после нулей
 };
 static MainPhase mainPhase = MAIN_PH_CROSSES_LONG; // текущая фаза главной анимации
 static uint32_t crossesDurMs = MAIN_CROSSES_MIN_MS; // случайная длительность крестов, базовые мс
@@ -126,45 +124,6 @@ static uint32_t animMs(uint32_t base) {
 // Полная перерисовка кадра из таблицы картинок с передачей задаче развертки.
 static void showFrame(const uint8_t (*src)[MATRIX_BYTES]) {
   Display::copy(Display::buff, src);
-  Display::present();
-}
-
-// Кадр с полосами поверх базового: копия базового кадра, поверх которой
-// побитовым OR наложены случайные горизонтальные линии. Кадр генерируется
-// ОДИН раз при входе в фазу полос и висит всю MAIN_STRIPES_MS без
-// перегенерации (уточнение пользователя: линии одним кадром).
-// Каждая линия занимает одну уникальную строку (толщина в один светодиод):
-// строки выбираются БЕЗ возвращения, поэтому две линии не могут оказаться
-// в одной строке и слиться OR-ом в отрезок длиннее MAIN_STRIPE_MAX_LEN (A62).
-// Длина случайная в [MAIN_STRIPE_MIN_LEN, MAIN_STRIPE_MAX_LEN], стартовая
-// колонка выбирается так, чтобы линия целиком влезала в экран.
-// Кресты/нули под линиями продолжают гореть. esp_random() - аппаратный RNG
-// ESP32, набор линий каждый цикл свой.
-static void renderStripesFrame(const uint8_t (*base)[MATRIX_BYTES]) {
-  const int cols = MATRIX_BYTES * 8; // 24 колонки
-  Display::copy(Display::buff, base);
-  const uint8_t lines = MAIN_STRIPE_MIN_LINES +
-      esp_random() % (MAIN_STRIPE_MAX_LINES - MAIN_STRIPE_MIN_LINES + 1);
-  // Пул строк 0..MATRIX_ROWS-1, перемешанный Fisher-Yates: первые lines
-  // элементов дают каждой линии собственную строку. Корректность гарантирует
-  // static_assert в config.h: MAIN_STRIPE_MAX_LINES <= MATRIX_ROWS.
-  uint8_t rows[MATRIX_ROWS];
-  for (uint8_t i = 0; i < MATRIX_ROWS; i++) rows[i] = i;
-  for (uint8_t i = MATRIX_ROWS - 1; i > 0; i--) {
-    const uint8_t j = esp_random() % (i + 1);
-    const uint8_t tmp = rows[i];
-    rows[i] = rows[j];
-    rows[j] = tmp;
-  }
-  for (uint8_t l = 0; l < lines; l++) {
-    const int row = rows[l]; // строка уникальна: слияние линий невозможно
-    const int len = MAIN_STRIPE_MIN_LEN +
-        esp_random() % (MAIN_STRIPE_MAX_LEN - MAIN_STRIPE_MIN_LEN + 1);
-    const int start = esp_random() % (cols - len + 1); // конец линии не выходит за экран
-    for (int c = start; c < start + len; c++) {
-      Display::buff[row][c >> 3] |= (uint8_t)(1 << (c & 7));
-    }
-  }
   Display::present();
 }
 
@@ -260,27 +219,17 @@ void service() {
           }
           break;
 
-        case MAIN_PH_CROSSES_SECOND: // повтор крестов перед полосами
+        case MAIN_PH_CROSSES_SECOND: // повторный короткий показ крестов
           if (!frameShown) {
             frameShown = true;
             showFrame(crosses);
           }
           if (elapsed >= animMs(MAIN_CROSSES_SECOND_MS)) {
-            enterMainPhase(MAIN_PH_STRIPES_CROSSES);
-          }
-          break;
-
-        case MAIN_PH_STRIPES_CROSSES: // полосы поверх крестов: один кадр на всю фазу
-          if (!frameShown) {
-            frameShown = true;
-            renderStripesFrame(crosses);
-          }
-          if (elapsed >= animMs(MAIN_STRIPES_MS)) {
             enterMainPhase(MAIN_PH_BLANK_AFTER_CROSSES);
           }
           break;
 
-        case MAIN_PH_BLANK_AFTER_CROSSES: // блэк-аут после полос на крестах
+        case MAIN_PH_BLANK_AFTER_CROSSES: // блэк-аут после повторных крестов
           if (!frameShown) {
             frameShown = true;
             showFrame(zeros);
@@ -296,16 +245,6 @@ void service() {
             showFrame(circles);
           }
           if (elapsed >= animMs(zerosDurMs)) {
-            enterMainPhase(MAIN_PH_STRIPES_ZEROS);
-          }
-          break;
-
-        case MAIN_PH_STRIPES_ZEROS: // полосы поверх нулей: один кадр на всю фазу
-          if (!frameShown) {
-            frameShown = true;
-            renderStripesFrame(circles);
-          }
-          if (elapsed >= animMs(MAIN_STRIPES_MS)) {
             enterMainPhase(MAIN_PH_BLANK_AFTER_ZEROS);
           }
           break;
