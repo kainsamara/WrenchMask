@@ -51,11 +51,14 @@ uint8_t getPic() {
   return prefs.getUChar(NVS_KEY_PIC, 0);
 }
 
-// Множитель скорости анимаций. Испорченное значение заменяется дефолтом.
+// Множитель скорости анимаций. Испорченное значение заменяется дефолтом,
+// а кэш сбрасывается в NAN: следующий setSpeed с дефолтом не совпадет с кэшем
+// и перезапишет мусор в NVS (A46).
 float getSpeed() {
   float s = prefs.getFloat(NVS_KEY_ASPEED, ANIM_SPEED_DEFAULT);
   if (!isfinite(s) || s < ANIM_SPEED_MIN || s > ANIM_SPEED_MAX) {
-    s = ANIM_SPEED_DEFAULT;
+    savedSpeed = NAN;
+    return ANIM_SPEED_DEFAULT;
   }
   savedSpeed = s; // кэш соответствует тому, что лежит в NVS
   return s;

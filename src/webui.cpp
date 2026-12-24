@@ -344,8 +344,9 @@ static void applyTxPower() {
     return;
   }
   bool txOk = WiFi.setTxPower((wifi_power_t)WIFI_TX_POWER);
+  // getTxPower возвращает четверти dBm, печатаем в dBm (A43): 34 -> 8.5 dBm
   Serial.printf("AP: setTxPower(%d qdBm)=%d, фактическая %.1f dBm\n",
-                WIFI_TX_POWER, txOk ? 1 : 0, (double)WiFi.getTxPower());
+                WIFI_TX_POWER, txOk ? 1 : 0, (double)WiFi.getTxPower() / 4.0);
 }
 
 void begin(const String& apPass) {

@@ -111,7 +111,7 @@ button:active{background:#1E2C44}
 // Дефолты скорости здесь - единственное статическое место на странице (A29):
 // до первого опроса /api/state это 0.5/0.25/2.0, дальше все из ответа.
 var LIM={maxlen:69,passmin:8,passmax:63,picmode:10,vlow:2.7,speed:0.5,speedmin:0.25,speedmax:2,speedstep:0.05},POLLMS=5000;
-var speedDrag=false,speedSendTimer=null;
+var speedDrag=false,speedPending=false,speedSendTimer=null;
 var MODES=[
 [0,"Главная","кресты и круги"],[1,"Строка","бегущий текст"],
 [2,"Мимими","мигание линий"],[3,"Миг","короткая вспышка"],
@@ -137,7 +137,8 @@ function buildModes(){
 }
 // Лимиты ввода из LIM: длины полей, границы слайдера и подписи. Вызывается
 // на старте (дефолты) и из applyState после каждого опроса /api/state.
-// Пока ползунок в руке (speedDrag), опрос не дергает ни его, ни подпись (A35).
+// Пока ползунок в руке (speedDrag) или висит незавершенная отправка (speedPending),
+// опрос не дергает ни его, ни подпись (A35, A42).
 function applyLimits(){
   $("phrase").maxLength=LIM.maxlen;
   $("pass").maxLength=LIM.passmax;
@@ -145,7 +146,7 @@ function applyLimits(){
   $("passhint").textContent="От "+LIM.passmin+" до "+LIM.passmax+" символов. После смены пароля переподключитесь к сети вручную.";
   var sp=$("speed");
   sp.min=LIM.speedmin;sp.max=LIM.speedmax;sp.step=LIM.speedstep;
-  if(!speedDrag){sp.value=LIM.speed;$("speedval").textContent="x"+Number(LIM.speed).toFixed(2)}
+  if(!speedDrag&&!speedPending){sp.value=LIM.speed;$("speedval").textContent="x"+Number(LIM.speed).toFixed(2)}
   $("speedhint").textContent="Множитель скорости всех анимаций, от x"+LIM.speedmin.toFixed(2)+" до x"+LIM.speedmax.toFixed(2)+". Сохраняется в памяти маски.";
 }
 function applyState(s){
@@ -201,23 +202,29 @@ $("nextpic").addEventListener("click",function(){post("/api/mode",{id:LIM.picmod
 $("speed").addEventListener("input",function(){
   $("speedval").textContent="x"+parseFloat(this.value).toFixed(2);
 });
-// пока ползунок в руке, 5-секундный опрос не перетаскивает его обратно (A35)
+// пока ползунок в руке, 5-секундный опрос не перетаскивает его обратно (A35).
+// сброс по pointerup/pointercancel, а не по change: клик без движения не оставляет
+// флаг поднятым навсегда (A45), между change и POST слайдер держит speedPending (A42)
 $("speed").addEventListener("pointerdown",function(){speedDrag=true});
 $("speed").addEventListener("touchstart",function(){speedDrag=true},{passive:true});
+$("speed").addEventListener("pointerup",function(){speedDrag=false});
+$("speed").addEventListener("pointercancel",function(){speedDrag=false});
 $("speed").addEventListener("change",function(){
-  speedDrag=false;
   var sl=this;
+  var val=sl.value; // захват немедленно: опрос не может откатить значение до POST (A42)
+  speedPending=true;
   // дебаунс 500 мс: серии change от стрелок клавиатуры не штампуют POST (A36)
   if(speedSendTimer)clearTimeout(speedSendTimer);
   speedSendTimer=setTimeout(function(){
     speedSendTimer=null;
-    post("/api/speed",{speed:sl.value}).then(function(r){
+    post("/api/speed",{speed:val}).then(function(r){
+      speedPending=false;
       if(r.ok){
         LIM.speed=r.speed;sl.value=r.speed;
         $("speedval").textContent="x"+Number(r.speed).toFixed(2);
         showMsg("Скорость x"+Number(r.speed).toFixed(2),true);
       }else{showMsg(r.error,false);loadState()}
-    }).catch(function(){showMsg("Нет связи с маской",false);loadState()});
+    }).catch(function(){speedPending=false;showMsg("Нет связи с маской",false);loadState()});
   },500);
 });
 $("passform").addEventListener("submit",function(e){
