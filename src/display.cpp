@@ -4,7 +4,7 @@
 #include <freertos/task.h>
 
 // ---------------------- А ТУТ НАЧИНАЕТСЯ МАГИЯ ОТ НЕМЕЗИДЫ -----------------
-// copy, shift и формат пересылки байтов перенесены из Wrench Mask 1.6.
+// copy и формат пересылки байтов перенесены из Wrench Mask 1.6.
 // Мультиплексирование строк дополнено явным удержанием и гашением.
 
 // Непрерывная развертка обязательна: матрица - динамическая индикация,
@@ -142,16 +142,6 @@ void copy(uint8_t dst[MATRIX_ROWS][MATRIX_BYTES], const uint8_t src[MATRIX_ROWS]
   for (int i = 0; i < MATRIX_ROWS; i++)
     for (int j = 0; j < MATRIX_BYTES; j++)
       dst[i][j] = src[i][j];
-}
-
-void shift() {
-  for (int i = 0; i < MATRIX_ROWS; i++) {
-    buff[i][0] = buff[i][0] << 1;
-    buff[i][0] = buff[i][0] | (buff[i][1] >> 7);
-    buff[i][1] = buff[i][1] << 1;
-    buff[i][1] = buff[i][1] | (buff[i][2] >> 7);
-    buff[i][2] = buff[i][2] << 1;
-  }
 }
 
 } // namespace Display
