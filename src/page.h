@@ -48,6 +48,10 @@ button:active{background:#1E2C44}
 #speed{flex:1;min-height:48px;accent-color:var(--ac);background:transparent}
 #speedval{min-width:70px;text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
 .hint{color:var(--muted);font-size:.8rem;margin-top:8px}
+#otafile{flex:1;background:#0D1424;border:1px solid var(--bd);border-radius:10px;min-height:48px;padding:8px 12px;color:var(--muted)}
+#otafile::file-selector-button{font:inherit;color:var(--fg);background:#223049;border:1px solid var(--bd);border-radius:10px;min-height:38px;padding:4px 12px;margin:0 10px 0 0;cursor:pointer}
+#otafile:disabled,#otasend:disabled{opacity:.5;cursor:not-allowed}
+#otaprogress{width:100%;height:14px;margin-top:10px;accent-color:var(--ac)}
 #msg{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;max-width:92%;background:#223049;border:1px solid var(--bd);border-radius:10px;padding:10px 16px;display:none;font-size:.9rem;z-index:5}
 #msg.ok{border-color:var(--ac);color:var(--ac)}
 #msg.err{border-color:var(--err);color:#F87171}
@@ -102,6 +106,17 @@ button:active{background:#1E2C44}
 <button id="setpass" type="submit">Сменить</button>
 </form>
 <div class="hint" id="passhint"></div>
+</section>
+
+<section>
+<h2>Обновление прошивки</h2>
+<div class="setrow"><span>Текущая версия</span><b id="fw">-</b></div>
+<form id="otaform" class="row">
+<input type="file" id="otafile" accept=".bin" aria-label="Файл прошивки .bin">
+<button class="primary" id="otasend" type="submit" disabled>Обновить</button>
+</form>
+<progress id="otaprogress" max="100" value="0" hidden aria-label="Прогресс обновления прошивки"></progress>
+<div class="hint" id="otahint"></div>
 </section>
 
 <div id="msg" role="status"></div>
@@ -162,6 +177,7 @@ function applyState(s){
   $("picrow").hidden=s.mode!==LIM.picmode;
   $("picname").textContent=s.picname||"";
   $("ssid").textContent=s.ssid;
+  $("fw").textContent=s.fw||"-";
   // без датчика АКБ вольтаж не показываем: 0.00 В - ложь (A31)
   var hasBatt=s.vbatok===1;
   var v=hasBatt?s.vbat.toFixed(2)+" В":"Нет датчика";
@@ -236,6 +252,76 @@ $("passform").addEventListener("submit",function(e){
     if(r.ok){showMsg("Пароль изменен, переподключитесь",true);$("pass").value=""}
     else showMsg(r.error,false);
   }).catch(function(){showMsg("Нет связи с маской",false)});
+});
+// OTA-обновление. XHR вместо fetch: только upload.onprogress показывает
+// процент отправки файла. Никаких внешних ресурсов - все встроено в страницу.
+// После ответа маска перезагрузится и соединение оборвется: poll /api/state
+// с повторными попытками ловит подъем и показывает новую версию.
+var otaBusy=false;
+function otaReset(){
+  otaBusy=false;
+  $("otafile").disabled=false;
+  $("otafile").value="";
+  $("otasend").disabled=true; // файла после сброса нет
+}
+function otaPoll(n){
+  fetch("/api/state").then(function(r){return r.json()}).then(function(s){
+    applyState(s);
+    $("otaprogress").hidden=true;
+    $("otahint").textContent="Готово. Версия "+(s.fw||"?");
+    showMsg("Прошивка обновлена",true);
+    otaReset();
+  }).catch(function(){
+    if(n>0){setTimeout(function(){otaPoll(n-1)},1500);return}
+    $("otaprogress").hidden=true;
+    $("otahint").textContent="Маска не отвечает. Обновите страницу.";
+    otaReset();
+  });
+}
+$("otafile").addEventListener("change",function(){
+  $("otasend").disabled=!this.files.length; // без файла кнопка неактивна
+  $("otahint").textContent="";
+});
+$("otaform").addEventListener("submit",function(e){
+  e.preventDefault();
+  if(otaBusy)return;
+  var f=$("otafile").files[0];
+  if(!f){showMsg("Выберите файл прошивки",false);return}
+  otaBusy=true;
+  $("otafile").disabled=true;
+  $("otasend").disabled=true; // блокировка на время загрузки
+  $("otaprogress").hidden=false;
+  $("otaprogress").value=0;
+  $("otahint").textContent="Загрузка 0%";
+  var x=new XMLHttpRequest();
+  x.open("POST","/update");
+  x.upload.onprogress=function(ev){
+    if(!ev.lengthComputable)return;
+    var p=Math.min(100,Math.round(ev.loaded/ev.total*100));
+    $("otaprogress").value=p;
+    $("otahint").textContent="Загрузка "+p+"%";
+  };
+  x.onload=function(){
+    var r=null;
+    try{r=JSON.parse(x.responseText)}catch(e){}
+    if(r&&r.ok){
+      $("otaprogress").removeAttribute("value"); // индикатор ожидания ребута
+      $("otahint").textContent="Прошивка загружена, маска перезагружается...";
+      setTimeout(function(){otaPoll(60)},1500);
+    }else{
+      $("otaprogress").hidden=true;
+      $("otahint").textContent=(r&&r.error)||("Ошибка обмена, код "+x.status);
+      otaReset();
+    }
+  };
+  x.onerror=function(){
+    $("otaprogress").hidden=true;
+    $("otahint").textContent="Нет связи с маской";
+    otaReset();
+  };
+  var fd=new FormData();
+  fd.append("file",f,f.name);
+  x.send(fd);
 });
 buildModes();
 applyLimits();

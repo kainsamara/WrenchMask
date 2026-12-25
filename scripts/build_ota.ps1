@@ -1,0 +1,52 @@
+﻿# Сборка OTA-бинарника WrenchMask: pio run + копирование firmware.bin в dist/.
+# Запуск из корня репозитория: powershell -File scripts/build_ota.ps1
+# Итог: dist/WrenchMask_<версия>_<yyyyMMdd-HHmm>.bin (артефакт, dist/ в .gitignore).
+# Внешних зависимостей нет: только PlatformIO этого же проекта.
+
+$ErrorActionPreference = 'Stop'
+
+# Корень проекта - родительская папка скрипта (pio нужен platformio.ini)
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+# pio.exe: типичный путь установки PlatformIO, фолбэк - pio из PATH
+$pio = 'C:\Users\Kain\.platformio\penv\Scripts\pio.exe'
+if (-not (Test-Path -LiteralPath $pio)) {
+    $cmd = Get-Command pio -ErrorAction SilentlyContinue
+    if (-not $cmd) {
+        Write-Error 'pio.exe не найден ни по пути установки PlatformIO, ни в PATH'
+        exit 1
+    }
+    $pio = $cmd.Source
+}
+
+Write-Host "Сборка: $pio run"
+& $pio run
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "pio run завершился с кодом $LASTEXITCODE"
+    exit $LASTEXITCODE
+}
+
+# Версия прошивки из include/config.h: #define FW_VERSION "x.y.z"
+$configPath = Join-Path $root 'include\config.h'
+$config = Get-Content -LiteralPath $configPath -Raw
+if ($config -notmatch '(?m)^\s*#define\s+FW_VERSION\s+"([^"]+)"') {
+    Write-Error "FW_VERSION не найден в $configPath"
+    exit 1
+}
+$version = $Matches[1]
+
+# Копирование собранного бинарника с версией и меткой времени в имени
+$src = Join-Path $root '.pio\build\esp32c3\firmware.bin'
+if (-not (Test-Path -LiteralPath $src)) {
+    Write-Error "Собранный firmware.bin не найден: $src"
+    exit 1
+}
+$dist = Join-Path $root 'dist'
+New-Item -ItemType Directory -Force -Path $dist | Out-Null
+$dst = Join-Path $dist ('WrenchMask_{0}_{1}.bin' -f $version, (Get-Date -Format 'yyyyMMdd-HHmm'))
+Copy-Item -LiteralPath $src -Destination $dst -Force
+
+$size = (Get-Item -LiteralPath $dst).Length
+Write-Host ('OTA-бинарник: {0}' -f $dst)
+Write-Host ('Размер: {0} байт ({1:N0} КБ)' -f $size, ($size / 1KB))

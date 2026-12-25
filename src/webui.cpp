@@ -1,5 +1,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Update.h>
+#include <esp_system.h>
 #include "webui.h"
 #include "page.h"
 #include "config.h"
@@ -16,6 +18,10 @@ static WebServer server(WEB_PORT);
 static float batteryVoltage = 0.0;
 static bool vbatOk = true;      // есть ли канал ADC на пине АКБ (из main)
 static uint32_t apRestartAt = 0; // время отложенного перезапуска AP, 0 - не запланирован
+static uint32_t otaRestartAt = 0; // время отложенной перезагрузки после OTA, 0 - не запланирована
+static String otaError;          // ошибка OTA, пустая - ошибки нет (живет от UPLOAD_FILE_START до ответа)
+static bool otaStarted = false;  // приходил UPLOAD_FILE_START (было multipart-поле с файлом)
+static bool otaOriginOk = true;  // Origin запроса /update допустим (проверяется на первом чанке)
 
 // Имена отслеживаемых событий WiFi для диагностики поднятия радио (A25).
 static const char* wifiEventName(arduino_event_id_t e) {
@@ -146,7 +152,9 @@ static void sendOk(bool ok, const char* error = "") {
 }
 
 static void handleState() {
-  String s = "{\"mode\":";
+  String s = "{\"fw\":\"";
+  s += FW_VERSION;
+  s += "\",\"mode\":";
   s += String(Modes::getMode());
   s += ",\"modename\":\"";
   s += jsonEscape(Modes::getModeName());
@@ -317,6 +325,106 @@ static void handleSpeed() {
   server.send(200, "application/json", s);
 }
 
+// Человекочитаемое описание ошибки Update: русская расшифровка кода,
+// исходная строка Update.errorString() добавляется в скобках для точности.
+static String updateErrorRu() {
+  String s;
+  switch (Update.getError()) {
+    case UPDATE_ERROR_OK: s = "нет ошибки"; break;
+    case UPDATE_ERROR_WRITE: s = "ошибка записи во flash"; break;
+    case UPDATE_ERROR_ERASE: s = "ошибка стирания flash"; break;
+    case UPDATE_ERROR_READ: s = "ошибка чтения flash"; break;
+    case UPDATE_ERROR_SPACE: s = "не хватает места в OTA-партиции"; break;
+    case UPDATE_ERROR_SIZE: s = "образ не помещается в партицию"; break;
+    case UPDATE_ERROR_STREAM: s = "обрыв потока данных"; break;
+    case UPDATE_ERROR_MD5: s = "контрольная сумма не сошлась"; break;
+    case UPDATE_ERROR_MAGIC_BYTE: s = "файл не похож на прошивку ESP32"; break;
+    case UPDATE_ERROR_ACTIVATE: s = "не удалось выбрать OTA-партицию"; break;
+    case UPDATE_ERROR_NO_PARTITION: s = "нет свободной OTA-партиции"; break;
+    case UPDATE_ERROR_BAD_ARGUMENT: s = "некорректные параметры записи"; break;
+    case UPDATE_ERROR_ABORT: s = "обновление прервано"; break;
+    default: s = "неизвестная ошибка"; break;
+  }
+  s += " (";
+  s += Update.errorString();
+  s += ")";
+  return s;
+}
+
+// Прием файла прошивки: WebServer сам разбирает multipart и отдает порции
+// по HTTP_UPLOAD_BUFLEN, здесь они пишутся в свободную OTA-партицию.
+// /update - единственный POST без лимита HTTP_MAX_BODY (EXEMPT): тело любого
+// размера стримится чанками во flash и целиком в оперативке не хранится,
+// postAllowed() для него не вызывается. Origin проверяется на первом чанке,
+// чтобы отвергнутое тело вообще не писалось во flash (читается в никуда).
+// Проверку magic-байта 0xE9 делает сам Update при первой записи.
+static void handleUpdateUpload() {
+  HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    otaStarted = true;
+    otaError = "";
+    otaOriginOk = originAllowed();
+    if (!otaOriginOk) {
+      Serial.println("OTA: отказ, недопустимый Origin");
+      return;
+    }
+    Serial.printf("OTA: прием файла %s\n", upload.filename.c_str());
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      otaError = "Не удалось начать запись: " + updateErrorRu();
+    }
+    return;
+  }
+  if (!otaOriginOk) return; // запрос уже отвергнут, чанки пропускаются
+  if (otaError.length() > 0) {
+    if (Update.isRunning()) Update.end(false);
+    return;
+  }
+  if (upload.status == UPLOAD_FILE_WRITE) {
+    if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+      otaError = "Ошибка записи: " + updateErrorRu();
+      Update.end(false);
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    Serial.printf("OTA: принято %u байт\n", (unsigned)upload.totalSize);
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    otaError = "Передача файла прервана";
+    Update.end(false);
+  }
+}
+
+// Финал /update: вызывается после разбора всего тела. Успех - конец записи,
+// JSON с FW_VERSION и отложенная перезагрузка (существующий millis-механизм
+// отложенных действий, как у перезапуска AP): за OTA_REBOOT_DELAY_MS ответ
+// успевает уйти, обрыв соединения при перезагрузке страница переживает
+// повторными опросами /api/state.
+static void handleUpdateFinish() {
+  bool ok = false;
+  if (!otaOriginOk || !originAllowed()) {
+    server.send(403, "application/json", "{\"ok\":false,\"error\":\"Недопустимый Origin\"}");
+  } else if (otaError.length() > 0) {
+    Serial.printf("OTA: ошибка: %s\n", otaError.c_str());
+    sendOk(false, otaError.c_str());
+  } else if (!otaStarted) {
+    // multipart с файлом не приходил (не тот Content-Type или пустое тело)
+    sendOk(false, "Файл прошивки не получен");
+  } else if (!Update.end(true)) {
+    String e = "Не удалось завершить запись: " + updateErrorRu();
+    Serial.printf("OTA: ошибка: %s\n", e.c_str());
+    sendOk(false, e.c_str());
+  } else {
+    ok = true;
+  }
+  otaStarted = false;
+  if (!ok) return;
+  Serial.printf("OTA: образ записан, версия %s, перезагрузка через %u мс\n",
+                FW_VERSION, (unsigned)OTA_REBOOT_DELAY_MS);
+  otaRestartAt = millis() + OTA_REBOOT_DELAY_MS;
+  String s = "{\"ok\":true,\"fw\":\"";
+  s += FW_VERSION;
+  s += "\"}";
+  server.send(200, "application/json", s);
+}
+
 // Страница отдается чанками: полная копия PAGE в оперативке не создается.
 static void sendPage() {
   const size_t total = sizeof(PAGE) - 1; // без завершающего нуля
@@ -383,6 +491,9 @@ void begin(const String& apPass) {
   server.on("/api/history", HTTP_GET, handleHistory);
   server.on("/api/password", HTTP_POST, handlePassword);
   server.on("/api/speed", HTTP_POST, handleSpeed);
+  // OTA-загрузка: третий аргумент - обработчик конца, четвертый - колбэк
+  // чанков multipart-тела (см. handleUpdateUpload)
+  server.on("/update", HTTP_POST, handleUpdateFinish, handleUpdateUpload);
   server.onNotFound([]() {
     server.send(404, "application/json", "{\"ok\":false,\"error\":\"Не найдено\"}");
   });
@@ -390,6 +501,13 @@ void begin(const String& apPass) {
 }
 
 void handleClient() {
+  // отложенная перезагрузка после OTA: JSON об успехе уже ушел клиенту
+  if (otaRestartAt != 0 && (int32_t)(millis() - otaRestartAt) >= 0) {
+    otaRestartAt = 0;
+    Serial.println("OTA: перезагрузка маски");
+    Serial.flush(); // хвост лога уходит в USB CDC до сброса
+    esp_restart();
+  }
   // отложенный перезапуск AP: ответ о смене пароля уже отправлен клиенту
   if (apRestartAt != 0 && (int32_t)(millis() - apRestartAt) >= 0) {
     apRestartAt = 0;
