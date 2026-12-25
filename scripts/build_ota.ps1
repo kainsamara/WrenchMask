@@ -37,25 +37,28 @@ if ($config -notmatch '(?m)^\s*#define\s+FW_VERSION\s+"([^"]+)"') {
 }
 $version = $Matches[1]
 
-# Копирование собранного бинарника с версией и меткой времени в имени.
-# Метка с секундами: подряд идущие сборки не затирают друг друга.
+# Собранный бинарник
 $src = Join-Path $root '.pio\build\esp32c3\firmware.bin'
 if (-not (Test-Path -LiteralPath $src)) {
     Write-Error "Собранный firmware.bin не найден: $src"
     exit 1
 }
+
+# Размер против OTA-партиции app0/app1 из default.csv (0x140000 = 1310720 байт):
+# бинарник больше партиции не зальется через /update, в dist он не попадает вовсе
+$otaPartitionSize = 1310720
+$size = (Get-Item -LiteralPath $src).Length
+if ($size -gt $otaPartitionSize) {
+    Write-Error ("Бинарник {0} байт больше OTA-партиции {1} байт - обновление не влезет" -f $size, $otaPartitionSize)
+    exit 1
+}
+
+# Копирование собранного бинарника с версией и меткой времени в имени.
+# Метка с секундами: подряд идущие сборки не затирают друг друга.
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $dst = Join-Path $dist ('WrenchMask_{0}_{1}.bin' -f $version, (Get-Date -Format 'yyyyMMdd-HHmmss'))
 Copy-Item -LiteralPath $src -Destination $dst -Force
 
-# Размер против OTA-партиции app0/app1 из default.csv (0x140000 = 1310720 байт):
-# бинарник больше партиции не зальется через /update
-$otaPartitionSize = 1310720
-$size = (Get-Item -LiteralPath $dst).Length
 Write-Host ('OTA-бинарник: {0}' -f $dst)
 Write-Host ('Размер: {0} байт ({1:N0} КБ)' -f $size, ($size / 1KB))
-if ($size -gt $otaPartitionSize) {
-    Write-Error ("Бинарник {0} байт больше OTA-партиции {1} байт - обновление не влезет" -f $size, $otaPartitionSize)
-    exit 1
-}

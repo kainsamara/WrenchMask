@@ -297,7 +297,7 @@ $("otaform").addEventListener("submit",function(e){
   $("otahint").textContent="Загрузка 0%";
   var x=new XMLHttpRequest();
   x.open("POST","/update");
-  x.timeout=120000; // большая прошивка по медленному WiFi пишется дольше дефолтных 60 с (A94)
+  x.timeout=120000; // лимит всей загрузки целиком, мс: большая прошивка по медленному WiFi льется дольше минуты (A94)
   x.upload.onprogress=function(ev){
     if(!ev.lengthComputable)return;
     var p=Math.min(100,Math.round(ev.loaded/ev.total*100));
@@ -320,6 +320,11 @@ $("otaform").addEventListener("submit",function(e){
   x.onerror=function(){
     $("otaprogress").hidden=true;
     $("otahint").textContent="Нет связи с маской";
+    otaReset();
+  };
+  x.ontimeout=function(){ // то же снятие блокировки, но по таймауту загрузки (Q55)
+    $("otaprogress").hidden=true;
+    $("otahint").textContent="Время загрузки истекло";
     otaReset();
   };
   var fd=new FormData();

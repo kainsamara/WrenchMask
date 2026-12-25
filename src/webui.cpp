@@ -425,12 +425,26 @@ static bool otaImageHeaderOk(const uint8_t* buf, size_t len) {
 // отбраковываются в END - end(true) активировал бы мусор (A90).
 static void handleUpdateUpload() {
   HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_ABORTED) {
+    // обрыв разбора тела обрабатывается первым, до любых отказных выходов:
+    // ответа клиенту не будет, сессия закрывается и состояние сбрасывается
+    // целиком, чтобы ничего не протекло в следующий запрос (A93, A97)
+    Serial.println("OTA: передача прервана");
+    if (Update.isRunning()) Update.end(false); // шла запись - освободить буфер
+    otaWatchdogCancel();
+    otaStarted = false;
+    otaError = "";
+    otaRefused = false;
+    otaHeaderChecked = false;
+    otaOriginOk = true;
+    return;
+  }
   if (upload.status == UPLOAD_FILE_START) {
     otaStarted = true;
     otaError = "";
     otaRefused = false;
     otaHeaderChecked = false;
-    otaWatchdogKick(); // A91: сторож armится с началом приема и перезапускается каждым колбэком
+    otaWatchdogKick(); // A91: arm при старте файла, дальше живет на колбэках
     if (otaRestartAt != 0) {
       // перезагрузка после прошлой загрузки уже запланирована: новая сессия
       // не начинается, тело пропускается, finish ответит 503 (A93)
@@ -454,13 +468,18 @@ static void handleUpdateUpload() {
     }
     return;
   }
+  // WRITE и END: сторож перезапускается до отказных выходов (A97). Пришел
+  // колбэк - передача идет, а не висит: отказный путь (перезагрузка уже
+  // запланирована, чужой Origin, отбракованный заголовок), который долго
+  // докачивается телом, маску не ребутает. Сторож срабатывает только когда
+  // колбэки перестают приходить вовсе - реально зависший сокет.
+  otaWatchdogKick();
   if (otaRefused || !otaOriginOk) return; // запрос уже отвергнут, чанки пропускаются
   if (otaError.length() > 0) {
     if (Update.isRunning()) Update.end(false);
     return;
   }
   if (upload.status == UPLOAD_FILE_WRITE) {
-    otaWatchdogKick();
     if (!otaHeaderChecked) {
       // первая порция файла: до записи во flash сверяем заголовок образа
       otaHeaderChecked = true;
@@ -476,7 +495,6 @@ static void handleUpdateUpload() {
       Update.end(false);
     }
   } else if (upload.status == UPLOAD_FILE_END) {
-    otaWatchdogKick();
     Serial.printf("OTA: принято %u байт\n", (unsigned)upload.totalSize);
     if (upload.totalSize < OTA_MIN_IMAGE_SIZE) {
       // меньше секторного буфера Update: ни один сектор не доходит до flash,
@@ -484,14 +502,6 @@ static void handleUpdateUpload() {
       otaError = "Файл слишком мал для прошивки";
       Update.end(false);
     }
-  } else if (upload.status == UPLOAD_FILE_ABORTED) {
-    // разбор тела оборвался: ответа клиенту не будет, сессия закрывается
-    // и состояние сбрасывается, чтобы не протекло в следующий запрос (A93)
-    Serial.println("OTA: передача прервана");
-    Update.end(false);
-    otaWatchdogCancel();
-    otaStarted = false;
-    otaError = "";
   }
 }
 
@@ -532,6 +542,7 @@ static void handleUpdateFinish() {
   otaError = "";
   otaRefused = false;
   otaHeaderChecked = false;
+  otaOriginOk = true; // отказ Origin не наследуется следующими запросами
   if (!ok) return;
   Serial.printf("OTA: образ записан, версия %s, перезагрузка через %u мс\n",
                 FW_VERSION, (unsigned)OTA_REBOOT_DELAY_MS);
