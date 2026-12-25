@@ -15,7 +15,7 @@ static const char PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <meta name="theme-color" content="#060907">
 <title>WrenchMask</title>
 <style>
-/* палитра: темная база + матричный зеленый акцент, контраст текста от 7:1 */
+/* палитра: темная база + матричный зеленый акцент, контраст текста от 4.9:1 */
 :root{color-scheme:dark;
 --bg:#060907;--bg2:#0A130C;--card:#0C130E;--field:#080D09;
 --raise:#131C15;--raise-h:#1B2A1F;--raise-a:#0F1811;
@@ -29,7 +29,7 @@ static const char PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 html{-webkit-text-size-adjust:100%}
-body{background:linear-gradient(180deg,var(--bg2),var(--bg) 260px) repeat-x var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;max-width:640px;margin:0 auto;padding:10px max(14px,env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
+body{background:linear-gradient(180deg,var(--bg2),var(--bg) 260px) repeat-x var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;max-width:640px;margin:0 auto;padding:10px 14px 28px;padding:10px max(14px,env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
 header{display:flex;align-items:baseline;justify-content:space-between;gap:var(--s2);padding:16px var(--s1) var(--s3);flex-wrap:wrap}
 h1{font-size:1.375rem;font-weight:700;letter-spacing:.04em}
 h1::before{content:"";display:inline-block;width:.5em;height:.5em;margin-right:.5em;background:var(--ac);border-radius:3px;box-shadow:0 0 14px rgba(53,240,106,.55);vertical-align:baseline}
@@ -67,6 +67,7 @@ input:disabled{opacity:.45}
 .primary{background:var(--ac);border-color:var(--ac);color:var(--on-ac);font-weight:700;white-space:nowrap;box-shadow:0 0 18px rgba(53,240,106,.2)}
 .primary:hover{background:var(--ac-h);border-color:var(--ac-h)}
 .primary:active{background:var(--ac);transform:translateY(1px)}
+button.primary:disabled,button.primary:disabled:hover{background:var(--ac);border-color:var(--ac);color:var(--on-ac);box-shadow:none}
 #hist{list-style:none;display:flex;flex-direction:column;gap:var(--s2)}
 #hist button{width:100%;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #hist .empty{color:var(--muted);font-size:.9rem;padding:4px 0}
@@ -140,14 +141,14 @@ section{padding:var(--s5)}
 <label for="speed">Множитель скорости всех анимаций</label>
 <div class="speedrow">
 <input type="range" id="speed">
-<output id="speedval" for="speed">x1.00</output>
+<output id="speedval" for="speed" aria-live="off">x1.00</output>
 </div>
 <p class="hint" id="speedhint"></p>
 </section>
 
 <section aria-labelledby="h-pass">
 <h2 id="h-pass">Смена пароля</h2>
-<form id="passform">
+<form id="passform" novalidate>
 <label for="pass">Новый пароль Wi-Fi</label>
 <div class="formrow">
 <input type="password" id="pass" autocomplete="new-password" placeholder="Новый пароль">
@@ -169,9 +170,10 @@ section{padding:var(--s5)}
 <button type="submit" class="primary" id="otasend" disabled>Обновить</button>
 </div>
 </form>
+<p class="hint">Во время загрузки анимация маски останавливается.</p>
 <div id="otabar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Прогресс обновления прошивки" hidden><div id="otafill"></div></div>
 <p id="otaperc" aria-hidden="true"></p>
-<p class="hint" id="otahint" aria-live="polite">Во время загрузки анимация маски останавливается.</p>
+<p class="hint" id="otahint" aria-live="polite"></p>
 </section>
 </main>
 
@@ -195,7 +197,9 @@ var msgTimer=null;
 function showMsg(text,ok){var m=$("msg");m.textContent=text;m.className=ok?"ok":"err";m.style.display="block";clearTimeout(msgTimer);msgTimer=setTimeout(function(){m.style.display="none"},3000)}
 function post(url,params){return fetch(url,{method:"POST",body:new URLSearchParams(params)}).then(function(r){return r.json()})}
 function bytes(s){try{return new TextEncoder().encode(s).length}catch(e){return unescape(encodeURIComponent(s)).length}}
-// имя режима для строки статуса: служебные временные режимы не показаны
+// запасное имя режима для строки статуса: серверное s.modename главное,
+// локальная таблица не знает только служебный LOWBATT (MIMIMI и Mиг,
+// хоть они и временные, в ней есть)
 function modeTitle(id){for(var i=0;i<MODES.length;i++)if(MODES[i][0]===id)return MODES[i][1];return null}
 function buildModes(){
   var g=$("modes");g.innerHTML="";
@@ -233,7 +237,7 @@ function applyState(s){
     b.classList.toggle("sel",on);
     b.setAttribute("aria-pressed",on?"true":"false");
   });
-  $("modename").textContent=modeTitle(s.mode)||"-";
+  $("modename").textContent=s.modename||modeTitle(s.mode)||"-";
   $("picrow").hidden=s.mode!==LIM.picmode;
   $("picname").textContent=s.picname||"";
   $("ssid").textContent=s.ssid;
@@ -379,6 +383,7 @@ $("otaform").addEventListener("submit",function(e){
     try{r=JSON.parse(x.responseText)}catch(e){}
     if(r&&r.ok){
       $("otabar").classList.add("wait"); // полоса ожидания ребута
+      $("otabar").removeAttribute("aria-valuenow"); // indeterminate: значения нет
       $("otaperc").textContent="";
       $("otahint").textContent="Прошивка загружена, маска перезагружается...";
       setTimeout(function(){otaPoll(60)},1500);
