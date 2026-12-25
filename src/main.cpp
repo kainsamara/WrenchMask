@@ -74,16 +74,23 @@ void setup() {
 }
 
 void loop() {
-  KB.read();
-  if (KB.justPressed()) {
-    Modes::onKeyShort(KB.getNum);
-  } else if (KB.isHold()) {
-    Modes::onKeyLong(KB.getNum);
-  }
+  // Правило stateMtx (см. webui.h): работа с Modes/Storage/batteryVoltage -
+  // только под мьютексом, вторая сторона - обработчики webTask. Один блок
+  // на всю итерацию: клавиши, батарея и сервис режимов атомарны друг
+  // относительно друга и относительно веб-запросов.
+  {
+    WebUi::StateGuard guard;
+    WebUi::noteLoopIteration(); // телеметрия maxloopgap для /api/state
+    KB.read();
+    if (KB.justPressed()) {
+      Modes::onKeyShort(KB.getNum);
+    } else if (KB.isHold()) {
+      Modes::onKeyLong(KB.getNum);
+    }
 
-  batteryService();
-  Modes::service();
-  WebUi::handleClient();
-  // Развертку матрицы делает задача Display (см. display.cpp):
-  // здесь кадры только формируются и отдаются через present().
+    batteryService();
+    Modes::service();
+  }
+  // Веб-сервер обслуживает своя задача webTask (см. webui.cpp), развертку
+  // матрицы - задача Display: loop не блокируется ни HTTP, ни сканированием.
 }

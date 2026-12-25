@@ -106,6 +106,7 @@ section{padding:var(--s5)}
 <div><dt>Режим</dt><dd id="modename">-</dd></div>
 <div><dt>Сеть</dt><dd id="ssid">-</dd></div>
 </dl>
+<p class="hint" id="gap" style="margin-top:0"></p>
 </section>
 
 <section aria-labelledby="h-modes">
@@ -242,6 +243,8 @@ function applyState(s){
   $("picname").textContent=s.picname||"";
   $("ssid").textContent=s.ssid;
   $("fw").textContent=s.fw||"-";
+  // телеметрия: максимальный разрыв итераций loop за окно опроса
+  $("gap").textContent="Разрыв цикла: "+(typeof s.maxloopgap==="number"?s.maxloopgap:0)+" мс";
   // без датчика АКБ вольтаж не показываем: 0.00 В - ложь (A31)
   var hasBatt=s.vbatok===1;
   var v=hasBatt?s.vbat.toFixed(2)+" В":"Нет датчика";

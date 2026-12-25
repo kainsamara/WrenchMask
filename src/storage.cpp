@@ -7,6 +7,7 @@ namespace Storage {
 static Preferences prefs;
 static int16_t savedMode = -1;   // режим, последний раз записанный или прочитанный из NVS
 static float savedSpeed = NAN;   // множитель скорости, записанный или прочитанный из NVS
+static int16_t savedPic = -1;    // индекс картинки, записанный или прочитанный из NVS
 
 // Лог неудачной записи в NVS: имя ключа без секретных значений.
 static void logPutFail(const char* key) {
@@ -48,7 +49,9 @@ uint8_t getMode() {
 }
 
 uint8_t getPic() {
-  return prefs.getUChar(NVS_KEY_PIC, 0);
+  uint8_t p = prefs.getUChar(NVS_KEY_PIC, 0);
+  savedPic = p; // кэш соответствует тому, что лежит в NVS
+  return p;
 }
 
 // Множитель скорости анимаций. Испорченное значение заменяется дефолтом,
@@ -86,7 +89,12 @@ void setMode(uint8_t mode) {
 }
 
 void setPic(uint8_t pic) {
-  if (prefs.putUChar(NVS_KEY_PIC, pic) == 0) logPutFail(NVS_KEY_PIC);
+  if ((int16_t)pic == savedPic) return;
+  if (prefs.putUChar(NVS_KEY_PIC, pic) == 0) {
+    logPutFail(NVS_KEY_PIC);
+    return;
+  }
+  savedPic = pic;
 }
 
 String getHistory() {

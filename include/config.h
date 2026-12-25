@@ -56,7 +56,6 @@
 #define AP_PASS_CHAR_MAX 0x7E       // верхняя граница печатного ASCII для пароля
 #define WEB_PORT 80                 // порт веб-сервера
 #define HTTP_MAX_BODY 512           // лимит тела POST-запроса, байт
-#define HTTP_PAGE_CHUNK 1024        // размер чанка отдачи страницы, байт
 #define AP_RESTART_DELAY_MS 750     // задержка перезапуска AP после смены пароля, мс
 #define OTA_REBOOT_DELAY_MS 1500    // задержка перезагрузки после OTA, мс: за это время ответ уходит клиенту
 // Мощность передатчика WiFi в четвертях dBm, понижена против просадок
@@ -64,6 +63,7 @@
 // 10 dBm у драйвера нет: соседние ступени 44 = 11 dBm и 34 = 8.5 dBm,
 // поэтому берем 34 - ближайшая дискретная ступень НЕ ВЫШЕ требуемых 10 dBm.
 #define WIFI_TX_POWER 34
+#define AP_CHANNEL 1            // канал точки доступа: 1-13, подбор на железе
 #define AP_START_WAIT_MS 1500   // ожидание события старта AP после softAP, мс
 #define AP_STATUS_PERIOD_MS 5000 // период печати состояния AP в Serial из loop, мс
 #define AP_PROBE_LOG_PERIOD_MS 1000 // минимальный период лога проб-запросов AP, мс

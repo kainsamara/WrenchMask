@@ -4,6 +4,13 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_app_format.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <lwip/sockets.h>
+#include <errno.h>
+#include <string.h>
 #include "webui.h"
 #include "page.h"
 #include "config.h"
@@ -13,10 +20,157 @@
 #include <stdlib.h>
 
 // Точка доступа и API. JSON собирается вручную конкатенацией строк.
+//
+// Правило мьютекса состояния: любые обращения к Modes::, Storage:: и
+// batteryVoltage - только под stateMtx (через StateGuard). loopTask держит
+// его на блок keys + Modes::service + batteryService, обработчики webTask -
+// на время работы с состоянием. Отправка ответов под мьютексом не делается.
 
 namespace WebUi {
 
-static WebServer server(WEB_PORT);
+// Таймауты веб-сервера, мс: базовые HTTP_MAX_DATA_WAIT и лимиты записи
+// WiFiClient::write заданы в библиотеке макросами без #ifndef, поэтому
+// переопределяются поведением MaskServer ниже.
+static const uint32_t WEB_DATA_WAIT_MS = 1000;     // ожидание данных от принятого клиента
+static const uint32_t WEB_STREAM_TIMEOUT_MS = 500; // Stream-таймаут чтения запроса
+static const uint32_t WEB_SEND_SLICE_MS = 250;     // срез ожидания готовности сокета на запись
+static const uint32_t WEB_SEND_DEADLINE_MS = 5000; // суммарный дедлайн записи без прогресса
+static const uint32_t WEB_SEND_STALL_LOG_MS = 200; // порог лога стопора записи
+
+// ===== Подкласс сервера =====
+// Базовый WiFiClient::write ждет готовности сокета до 10 с (select 1 с на
+// 10 повторов), а страница раньше уходила 69 такими записями - loopTask
+// вяз на отдаче одной страницы до минуты. Здесь каждая порция уходит
+// неблокирующим send, готовность ждется срезами по 250 мс, а 5 с без
+// единого байта рвут соединение: блокировка webTask ограничена сверху.
+class MaskServer : public WebServer {
+public:
+  explicit MaskServer(int port) : WebServer(port) {}
+
+  // Копия WebServer::handleClient (arduino-esp32 2.0.17) с двумя отличиями:
+  // принятый клиент получает Stream-таймаут 500 мс, а молчание после
+  // подключения отпускается за 1000 мс вместо базовых HTTP_MAX_DATA_WAIT
+  // 5000 мс. Оригинальный комментарий про Chrome вырезан: ветка
+  // HC_WAIT_CLOSE в базе и так закомментирована.
+  void handleClient() override {
+    if (_currentStatus == HC_NONE) {
+      _currentClient = _server.available();
+      if (!_currentClient) {
+        if (_nullDelay) {
+          delay(1);
+        }
+        return;
+      }
+      _currentClient.setTimeout(WEB_STREAM_TIMEOUT_MS);
+      _currentStatus = HC_WAIT_READ;
+      _statusChange = millis();
+    }
+
+    bool keepCurrentClient = false;
+    bool callYield = false;
+
+    if (_currentClient.connected()) {
+      switch (_currentStatus) {
+      case HC_NONE:
+        break;
+      case HC_WAIT_READ:
+        if (_currentClient.available()) {
+          if (_parseRequest(_currentClient)) {
+            _currentClient.setTimeout(WEB_STREAM_TIMEOUT_MS);
+            _contentLength = CONTENT_LENGTH_NOT_SET;
+            _handleRequest();
+          }
+        } else {
+          if (millis() - _statusChange <= WEB_DATA_WAIT_MS) {
+            keepCurrentClient = true;
+          }
+          callYield = true;
+        }
+        break;
+      case HC_WAIT_CLOSE:
+        if (millis() - _statusChange <= HTTP_MAX_CLOSE_WAIT) {
+          keepCurrentClient = true;
+          callYield = true;
+        }
+        break;
+      }
+    }
+
+    if (!keepCurrentClient) {
+      _currentClient = WiFiClient();
+      _currentStatus = HC_NONE;
+      _currentUpload.reset();
+      _currentRaw.reset();
+    }
+
+    if (callYield) {
+      yield();
+    }
+  }
+
+protected:
+  // Запись ответа с дедлайном: цикл неблокирующих send с select-ожиданием
+  // готовности. Прогресс сбрасывает счетчик дедлайна, стопор дольше
+  // WEB_SEND_STALL_LOG_MS логируется, WEB_SEND_DEADLINE_MS без байта рвет
+  // соединение. Ошибка сокета - тоже разрыв: зависаний без выхода нет.
+  size_t _currentClientWrite(const char* b, size_t l) override {
+    int fd = _currentClient.fd();
+    if (fd < 0 || l == 0) {
+      return 0;
+    }
+    size_t sent = 0;
+    uint32_t lastProgress = millis();
+    bool stalledLogged = false;
+    while (sent < (size_t)l) {
+      uint32_t stall = millis() - lastProgress;
+      if (stall >= WEB_SEND_DEADLINE_MS) {
+        Serial.printf("WEB: запись оборвана, %u мс без прогресса\n",
+                      (unsigned)stall);
+        _currentClient.stop();
+        break;
+      }
+      if (!stalledLogged && stall > WEB_SEND_STALL_LOG_MS) {
+        stalledLogged = true;
+        Serial.printf("WEB: отправка застопорилась %u мс\n", (unsigned)stall);
+      }
+      fd_set set;
+      struct timeval tv;
+      FD_ZERO(&set);
+      FD_SET(fd, &set);
+      tv.tv_sec = 0;
+      tv.tv_usec = WEB_SEND_SLICE_MS * 1000;
+      int ready = ::select(fd + 1, nullptr, &set, nullptr, &tv);
+      if (ready < 0) {
+        _currentClient.stop();
+        break;
+      }
+      if (ready == 0) {
+        continue; // срез прошел впустую: deadline проверится вверху цикла
+      }
+      int res = ::send(fd, b + sent, l - sent, MSG_DONTWAIT);
+      if (res > 0) {
+        sent += (size_t)res;
+        lastProgress = millis();
+        continue;
+      }
+      if (res < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                      errno == EINTR)) {
+        continue; // буфер сокета полон: снова ждем готовность срезом select
+      }
+      _currentClient.stop();
+      break;
+    }
+    return sent;
+  }
+
+  // На ESP32 флеш отображена в адресное пространство: запись из PROGMEM
+  // идет тем же путем, копия не нужна.
+  size_t _currentClientWrite_P(PGM_P b, size_t l) override {
+    return _currentClientWrite((const char*)b, l);
+  }
+};
+
+static MaskServer server(WEB_PORT);
 static float batteryVoltage = 0.0;
 static bool vbatOk = true;      // есть ли канал ADC на пине АКБ (из main)
 static uint32_t apRestartAt = 0; // время отложенного перезапуска AP, 0 - не запланирован
@@ -26,6 +180,17 @@ static bool otaStarted = false;  // приходил UPLOAD_FILE_START (было
 static bool otaRefused = false;  // запрос отвергнут на старте (уже запланирована перезагрузка), finish ответит 503
 static bool otaHeaderChecked = false; // заголовок образа по первой порции уже проверен
 static bool otaOriginOk = true;  // Origin запроса /update допустим (проверяется на первом чанке)
+
+// Мьютекс общего состояния (правило - в шапке namespace): создается в begin
+// до старта webTask, поэтому stateLock без него не вызывается на практике.
+static SemaphoreHandle_t stateMtx = nullptr;
+
+// Телеметрия цикла loop: loopTask отмечает каждую итерацию в
+// noteLoopIteration, /api/state отдает максимум разрыва между итерациями
+// за окно LOOP_GAP_WINDOW_MS. Число показывает стопоры loop в цифрах.
+static const uint32_t LOOP_GAP_WINDOW_MS = 60000; // окно жизни максимума, мс
+static uint32_t loopGapMax = 0;
+static uint32_t loopGapWindowStart = 0;
 
 // Имена отслеживаемых событий WiFi для диагностики поднятия радио (A25).
 static const char* wifiEventName(arduino_event_id_t e) {
@@ -156,47 +321,56 @@ static void sendOk(bool ok, const char* error = "") {
 }
 
 static void handleState() {
-  String s = "{\"fw\":\"";
-  s += FW_VERSION;
-  s += "\",\"mode\":";
-  s += String(Modes::getMode());
-  s += ",\"modename\":\"";
-  s += jsonEscape(Modes::getModeName());
-  s += "\",\"pic\":";
-  s += String(Modes::getPic());
-  s += ",\"picname\":\"";
-  s += jsonEscape(Modes::getPicName());
-  s += "\",\"text\":\"";
-  s += jsonEscape(Modes::getText());
-  s += "\",\"vbat\":";
-  s += String(batteryVoltage, VBAT_DECIMALS);
-  // работоспособность датчика АКБ: без него страница показывает "Нет датчика"
-  s += ",\"vbatok\":";
-  s += vbatOk ? "1" : "0";
-  s += ",\"ssid\":\"";
-  s += AP_SSID;
-  // лимиты для страницы: единый источник значений вместо дублей в JS
-  s += "\",\"maxlen\":";
-  s += String(TEXT_BUFFER_SIZE - 1);
-  s += ",\"passmin\":";
-  s += String(AP_PASS_MIN);
-  s += ",\"passmax\":";
-  s += String(AP_PASS_MAX);
-  s += ",\"histsize\":";
-  s += String(HISTORY_MAX);
-  s += ",\"picmode\":";
-  s += String(MODE_PIC);
-  s += ",\"vlow\":";
-  s += String(VBAT_LOW_V, 1);
-  s += ",\"speed\":";
-  s += String(Modes::getSpeed(), 2);
-  s += ",\"speedmin\":";
-  s += String(ANIM_SPEED_MIN, 2);
-  s += ",\"speedmax\":";
-  s += String(ANIM_SPEED_MAX, 2);
-  s += ",\"speedstep\":";
-  s += String(ANIM_SPEED_STEP, 2);
-  s += "}";
+  // Сборка под stateMtx (Modes/batteryVoltage/loopGapMax - общие с loopTask),
+  // отправка - после освобождения.
+  String s;
+  {
+    StateGuard guard;
+    s = "{\"fw\":\"";
+    s += FW_VERSION;
+    s += "\",\"mode\":";
+    s += String(Modes::getMode());
+    s += ",\"modename\":\"";
+    s += jsonEscape(Modes::getModeName());
+    s += "\",\"pic\":";
+    s += String(Modes::getPic());
+    s += ",\"picname\":\"";
+    s += jsonEscape(Modes::getPicName());
+    s += "\",\"text\":\"";
+    s += jsonEscape(Modes::getText());
+    s += "\",\"vbat\":";
+    s += String(batteryVoltage, VBAT_DECIMALS);
+    // работоспособность датчика АКБ: без него страница показывает "Нет датчика"
+    s += ",\"vbatok\":";
+    s += vbatOk ? "1" : "0";
+    s += ",\"ssid\":\"";
+    s += AP_SSID;
+    // лимиты для страницы: единый источник значений вместо дублей в JS
+    s += "\",\"maxlen\":";
+    s += String(TEXT_BUFFER_SIZE - 1);
+    s += ",\"passmin\":";
+    s += String(AP_PASS_MIN);
+    s += ",\"passmax\":";
+    s += String(AP_PASS_MAX);
+    s += ",\"histsize\":";
+    s += String(HISTORY_MAX);
+    s += ",\"picmode\":";
+    s += String(MODE_PIC);
+    s += ",\"vlow\":";
+    s += String(VBAT_LOW_V, 1);
+    s += ",\"speed\":";
+    s += String(Modes::getSpeed(), 2);
+    s += ",\"speedmin\":";
+    s += String(ANIM_SPEED_MIN, 2);
+    s += ",\"speedmax\":";
+    s += String(ANIM_SPEED_MAX, 2);
+    s += ",\"speedstep\":";
+    s += String(ANIM_SPEED_STEP, 2);
+    // максимум разрыва итераций loop за окно: телеметрия стопоров loop
+    s += ",\"maxloopgap\":";
+    s += String(loopGapMax);
+    s += "}";
+  }
   server.send(200, "application/json", s);
 }
 
@@ -208,35 +382,32 @@ static void handleMode() {
     return;
   }
   long id = idStr.toInt();
+  const char* error = nullptr; // отказ заполняется под мьютексом, ответ - вне его
   if (id >= MODE_COUNT) {
-    sendOk(false, "Недопустимый режим");
-    return;
-  }
-  if (id == MODE_PIC) {
-    String pic = server.arg("pic");
-    // пустой pic (кнопка "Картинка" шлет только id), next и prev: сначала
-    // вход в режим картинки с текущим индексом - кадр показывается, режим
-    // и индекс сохраняются в NVS даже при постороннем режиме (A18, A21)
-    if (pic.length() == 0 || pic == "next" || pic == "prev") {
-      Modes::setPic(Modes::getPic());
-      if (pic == "next") Modes::nextPic();
-      else if (pic == "prev") Modes::prevPic();
-    } else {
-      if (!isDigits(pic)) {
-        sendOk(false, "Некорректный индекс картинки");
-        return;
-      }
-      long p = pic.toInt();
-      if (p >= Modes::getPicCount()) {
-        sendOk(false, "Недопустимый индекс картинки");
-        return;
-      }
-      Modes::setPic((uint8_t)p);
-    }
+    error = "Недопустимый режим";
   } else {
-    Modes::setMode((uint8_t)id);
+    StateGuard guard; // Modes - только под stateMtx
+    if (id == MODE_PIC) {
+      String pic = server.arg("pic");
+      // пустой pic (кнопка "Картинка" шлет только id), next и prev: сначала
+      // вход в режим картинки с текущим индексом - кадр показывается, режим
+      // и индекс сохраняются в NVS даже при постороннем режиме (A18, A21)
+      if (pic.length() == 0 || pic == "next" || pic == "prev") {
+        Modes::setPic(Modes::getPic());
+        if (pic == "next") Modes::nextPic();
+        else if (pic == "prev") Modes::prevPic();
+      } else if (!isDigits(pic)) {
+        error = "Некорректный индекс картинки";
+      } else if (pic.toInt() >= Modes::getPicCount()) {
+        error = "Недопустимый индекс картинки";
+      } else {
+        Modes::setPic((uint8_t)pic.toInt());
+      }
+    } else {
+      Modes::setMode((uint8_t)id);
+    }
   }
-  sendOk(true);
+  sendOk(error == nullptr, error == nullptr ? "" : error);
 }
 
 static void handleText() {
@@ -248,16 +419,23 @@ static void handleText() {
     return;
   }
   text = cutUtf8(text, TEXT_BUFFER_SIZE - 1);
-  Modes::setText(text);
-  Storage::pushHistory(text);
-  // "Запустить" и тап по истории сразу показывают строку: включаем режим
-  // текста (постоянный, попадает в NVS как текущий) (A17)
-  Modes::setMode(MODE_TEXT);
+  {
+    StateGuard guard; // Modes/Storage - только под stateMtx
+    Modes::setText(text);
+    Storage::pushHistory(text);
+    // "Запустить" и тап по истории сразу показывают строку: включаем режим
+    // текста (постоянный, попадает в NVS как текущий) (A17)
+    Modes::setMode(MODE_TEXT);
+  }
   sendOk(true);
 }
 
 static void handleHistory() {
-  String raw = Storage::getHistory();
+  String raw;
+  {
+    StateGuard guard; // Storage - только под stateMtx
+    raw = Storage::getHistory();
+  }
   String s = "[";
   int start = 0;
   bool first = true;
@@ -292,7 +470,10 @@ static void handlePassword() {
       return;
     }
   }
-  Storage::setApPass(pass);
+  {
+    StateGuard guard; // Storage - только под stateMtx
+    Storage::setApPass(pass);
+  }
   // перезапуск AP отложен: сначала клиенту уходит ответ о смене пароля.
   // без softAPdisconnect: просто повторный softAP с новым паролем.
   apRestartAt = millis() + AP_RESTART_DELAY_MS;
@@ -322,9 +503,14 @@ static void handleSpeed() {
     return;
   }
   v = roundf(v / ANIM_SPEED_STEP) * ANIM_SPEED_STEP;
-  Modes::setSpeed(v);
+  float applied;
+  {
+    StateGuard guard; // Modes - только под stateMtx
+    Modes::setSpeed(v);
+    applied = Modes::getSpeed();
+  }
   String s = "{\"ok\":true,\"speed\":";
-  s += String(Modes::getSpeed(), 2);
+  s += String(applied, 2);
   s += "}";
   server.send(200, "application/json", s);
 }
@@ -356,9 +542,9 @@ static String updateErrorRu() {
 }
 
 // ===== Сторожевой таймер приема прошивки (A91) =====
-// Разбор multipart идет в loop: библиотечный _uploadReadByte ждет байт от
+// Разбор multipart идет в webTask: библиотечный _uploadReadByte ждет байт от
 // клиента без таймаута, подвисшая или оборванная передача навсегда вешает
-// loop. Одноразовый esp_timer перезапускается каждым колбэком порций;
+// задачу. Одноразовый esp_timer перезапускается каждым колбэком порций;
 // если порций нет дольше OTA_WATCHDOG_MS - перезагрузка: образ еще не
 // активирован, маска поднимается на старой прошивке.
 static esp_timer_handle_t otaWatchdog = nullptr;
@@ -414,7 +600,10 @@ static bool otaImageHeaderOk(const uint8_t* buf, size_t len) {
   return magicWord == (uint32_t)ESP_APP_DESC_MAGIC_WORD;
 }
 
-// Прием файла прошивки: WebServer сам разбирает multipart и отдает порции
+// Прием файла прошивки: колбэки выполняются в webTask БЕЗ мьютекса состояния -
+// Modes/Storage/batteryVoltage здесь не трогаются (только Update и ответы),
+// захват был бы бессмысленной блокировкой loopTask на все время записи flash.
+// WebServer сам разбирает multipart и отдает порции
 // по HTTP_UPLOAD_BUFLEN, здесь они пишутся в свободную OTA-партицию.
 // /update - единственный POST без лимита HTTP_MAX_BODY (EXEMPT): тело любого
 // размера стримится чанками во flash и целиком в оперативке не хранится,
@@ -581,18 +770,21 @@ public:
   }
 };
 
-// Страница отдается чанками: полная копия PAGE в оперативке не создается.
+// Страница отдается одной записью с Content-Length вместо chunked-цикла из
+// десятков записей: меньше шансов упереться в ждущий сокет, нет копирования
+// тела чанками в оперативке. Кеш: ETag по версии прошивки, при совпадении
+// If-None-Match уходит 304 без тела - повторные визиты не качают страницу.
 static void sendPage() {
   const size_t total = sizeof(PAGE) - 1; // без завершающего нуля
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "text/html", "");
-  char chunk[HTTP_PAGE_CHUNK + 1];
-  for (size_t off = 0; off < total; off += HTTP_PAGE_CHUNK) {
-    size_t len = (total - off > HTTP_PAGE_CHUNK) ? HTTP_PAGE_CHUNK : (total - off);
-    memcpy(chunk, PAGE + off, len);
-    server.sendContent(chunk, len);
+  server.sendHeader("Cache-Control", "max-age=86400");
+  server.sendHeader("ETag", FW_VERSION);
+  if (server.hasHeader("If-None-Match") &&
+      server.header("If-None-Match") == FW_VERSION) {
+    server.send(304, "text/html", ""); // тело не нужно: клиент возьмет из кеша
+    return;
   }
-  server.sendContent(""); // признак конца chunked-ответа
+  server.setContentLength(total);
+  server.send_P(200, "text/html", PAGE); // единственная запись тела ответа
 }
 
 // Применение пониженной TX-мощности против просадок питания при старте
@@ -613,13 +805,45 @@ static void applyTxPower() {
                 WIFI_TX_POWER, txOk ? 1 : 0, (double)WiFi.getTxPower() / 4.0);
 }
 
+static void webTask(void*); // цикл задачи сервера, определен после service()
+
+// Чистый конфиг AP перед WiFi.softAP: фреймворковый softAP собирает
+// wifi_config_t на стеке БЕЗ обнуления и при несовпадении сравниваемых
+// полей применяет ее целиком - вместе с мусором неинициализированных
+// байтов. Здесь конфиг обнуляется и заполняется ровно теми полями, что
+// пишет WiFiAP.cpp 2.0.17 (ssid, ssid_len, password, authmode,
+// pairwise_cipher, channel, max_connection, beacon_interval, ssid_hidden,
+// ftm_responder): после этого softAP видит совпадение и свой set_config с
+// мусором не выполняет.
+static bool applyCleanApConfig(const char* apPass) {
+  wifi_config_t conf;
+  memset(&conf, 0, sizeof(conf)); // никакого мусора в неизменяемых полях
+  strlcpy((char*)conf.ap.ssid, AP_SSID, sizeof(conf.ap.ssid));
+  conf.ap.ssid_len = strlen(AP_SSID);
+  strlcpy((char*)conf.ap.password, apPass, sizeof(conf.ap.password));
+  conf.ap.channel = AP_CHANNEL;
+  conf.ap.authmode = WIFI_AUTH_WPA2_PSK;     // пароль всегда задан (>= 8 символов)
+  conf.ap.pairwise_cipher = WIFI_CIPHER_TYPE_CCMP; // TKIP выключен, как в WiFiAP.cpp
+  conf.ap.ssid_hidden = 0;
+  conf.ap.max_connection = 4;
+  conf.ap.beacon_interval = 100;
+  conf.ap.ftm_responder = false;
+  esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &conf);
+  if (err != ESP_OK) {
+    Serial.printf("AP: чистый конфиг не применен, err=%d\n", (int)err);
+    return false;
+  }
+  return true;
+}
+
 void begin(const String& apPass) {
   // обработчик регистрируется до WiFi.mode: в лог попадут и WIFI_READY,
   // и события поднятия AP (A25)
   WiFi.onEvent(onWifiEvent);
   bool modeOk = WiFi.mode(WIFI_AP);
   Serial.printf("AP: WiFi.mode(WIFI_AP)=%d\n", modeOk);
-  bool apOk = WiFi.softAP(AP_SSID, apPass.c_str());
+  applyCleanApConfig(apPass.c_str()); // без мусора в конфиге, см. функцию выше
+  bool apOk = WiFi.softAP(AP_SSID, apPass.c_str(), AP_CHANNEL);
   // пароль не печатается: только его длина
   Serial.printf("AP: softAP=%d ssid=%s ch=%d mac=%s passlen=%u\n",
                 apOk ? 1 : 0, AP_SSID, (int)WiFi.channel(),
@@ -635,10 +859,11 @@ void begin(const String& apPass) {
   Serial.print("  IP: ");
   Serial.println(WiFi.softAPIP());
 
-  // без внутренней задержки в handleClient: loop не блокируется
+  // без внутренней задержки в handleClient: webTask крутится сам, delay(1)
+  // ему не нужен
   server.enableDelay(false);
-  static const char* collectList[] = {"Content-Length", "Origin"};
-  server.collectHeaders(collectList, 2);
+  static const char* collectList[] = {"Content-Length", "Origin", "If-None-Match"};
+  server.collectHeaders(collectList, 3);
 
   server.on("/", HTTP_GET, sendPage);
   server.on("/api/state", HTTP_GET, handleState);
@@ -654,9 +879,23 @@ void begin(const String& apPass) {
     server.send(404, "application/json", "{\"ok\":false,\"error\":\"Не найдено\"}");
   });
   server.begin();
+
+  // мьютекс состояния: создается до старта webTask, чтобы обработчики
+  // с первой же секунды работали по правилу stateMtx
+  stateMtx = xSemaphoreCreateMutex();
+  if (stateMtx == nullptr) {
+    Serial.println("WEB: не создан мьютекс состояния, защита выключена");
+  }
+  // Задача веб-сервера: весь HTTP (отдача страницы, API, OTA) уходит из
+  // loopTask, маска не застывает на время отдачи страницы. Приоритет 1 -
+  // как у loopTask, справедливое деление тактов; стек 8192 байт хватает
+  // на разбор multipart OTA. webTask живет до перезагрузки, хендл не нужен.
+  if (xTaskCreate(webTask, "web", 8192, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("WEB: не создана задача webTask, веб-интерфейс недоступен");
+  }
 }
 
-void handleClient() {
+void service() {
   // отложенная перезагрузка после OTA: JSON об успехе уже ушел клиенту
   if (otaRestartAt != 0 && (int32_t)(millis() - otaRestartAt) >= 0) {
     otaRestartAt = 0;
@@ -667,8 +906,13 @@ void handleClient() {
   // отложенный перезапуск AP: ответ о смене пароля уже отправлен клиенту
   if (apRestartAt != 0 && (int32_t)(millis() - apRestartAt) >= 0) {
     apRestartAt = 0;
-    String pass = Storage::getApPass(); // пароль не печатается в Serial
-    if (!WiFi.softAP(AP_SSID, pass.c_str())) {
+    String pass;
+    {
+      StateGuard guard; // Storage - только под stateMtx
+      pass = Storage::getApPass(); // пароль не печатается в Serial
+    }
+    applyCleanApConfig(pass.c_str()); // и здесь без мусора в конфиге
+    if (!WiFi.softAP(AP_SSID, pass.c_str(), AP_CHANNEL)) {
       Serial.println("AP: не удалось применить новый пароль");
     } else {
       applyTxPower(); // после перезапуска AP мощность применяется заново (A30)
@@ -685,14 +929,49 @@ void handleClient() {
   server.handleClient();
 }
 
+// Цикл задачи webTask: обслуживание сервера + короткая уступка такта,
+// чтобы loopTask и задача развертки матрицы не голодали между запросами.
+static void webTask(void*) {
+  for (;;) {
+    service();
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
 void setBatteryVoltage(float v) {
+  // вызывается из loopTask под stateMtx: batteryVoltage читается в
+  // handleState тоже под мьютексом (правило состояния)
   batteryVoltage = v;
 }
 
 // Флаг работоспособности ADC на пине АКБ, выставляется из main при старте:
 // без него /api/state отдавал бы бессмысленные 0.00 В (A31).
 void setVbatOk(bool ok) {
+  // вызывается один раз из setup до старта webTask: мьютекс не нужен
   vbatOk = ok;
+}
+
+// Отметка итерации loop: максимум разрыва между итерациями за окно
+// LOOP_GAP_WINDOW_MS уходит в /api/state как maxloopgap (телеметрия
+// стопоров). Вызывается из loopTask под stateMtx.
+void noteLoopIteration() {
+  uint32_t now = millis();
+  static uint32_t prev = now; // первая итерация дает разрыв 0
+  uint32_t gap = now - prev;
+  prev = now;
+  if (now - loopGapWindowStart >= LOOP_GAP_WINDOW_MS) {
+    loopGapWindowStart = now;
+    loopGapMax = 0; // окно кончилось: старый максимум не висит вечно
+  }
+  if (gap > loopGapMax) loopGapMax = gap;
+}
+
+void stateLock() {
+  if (stateMtx) xSemaphoreTake(stateMtx, portMAX_DELAY);
+}
+
+void stateUnlock() {
+  if (stateMtx) xSemaphoreGive(stateMtx);
 }
 
 } // namespace WebUi
