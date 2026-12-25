@@ -21,7 +21,8 @@ namespace Display {
 static uint8_t frames[2][MATRIX_ROWS][MATRIX_BYTES]; // два кадровых буфера
 
 static uint8_t (*front)[MATRIX_BYTES] = frames[0]; // читает задача развертки
-uint8_t (*buff)[MATRIX_BYTES] = frames[1];         // пишет loopTask (back)
+uint8_t (*buff)[MATRIX_BYTES] = frames[1];         // пишет loopTask под stateMtx
+                                                   // (webTask дисплей не трогает)
 
 static std::atomic<bool> frameReady{false}; // back сформирован и ждет свапа
 

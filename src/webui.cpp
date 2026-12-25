@@ -32,7 +32,7 @@ namespace WebUi {
 // WiFiClient::write заданы в библиотеке макросами без #ifndef, поэтому
 // переопределяются поведением MaskServer ниже.
 static const uint32_t WEB_DATA_WAIT_MS = 1000;     // ожидание данных от принятого клиента
-static const uint32_t WEB_STREAM_TIMEOUT_MS = 500; // Stream-таймаут чтения запроса
+static const uint32_t WEB_STREAM_TIMEOUT_MS = 500; // Stream-таймаут чтения запроса, мс
 static const uint32_t WEB_SEND_SLICE_MS = 250;     // срез ожидания готовности сокета на запись
 static const uint32_t WEB_SEND_DEADLINE_MS = 5000; // суммарный дедлайн записи без прогресса
 static const uint32_t WEB_SEND_STALL_LOG_MS = 200; // порог лога стопора записи
@@ -61,7 +61,13 @@ public:
         }
         return;
       }
-      _currentClient.setTimeout(WEB_STREAM_TIMEOUT_MS);
+      // Stream-таймаут чтения запроса. Вызов строго квалифицированный:
+      // WiFiClient::setTimeout(uint32_t) в 2.0.17 трактует аргумент как
+      // СЕКУНДЫ и ставит SO_RCVTIMEO - 500 превратилось бы в 500 с.
+      // Базовый Stream::setTimeout работает в миллисекундах, его и видят
+      // timedRead/readStringUntil при разборе запроса; сокетные опции
+      // остаются дефолтными, запись ответа идет своим select-циклом.
+      _currentClient.Stream::setTimeout(WEB_STREAM_TIMEOUT_MS);
       _currentStatus = HC_WAIT_READ;
       _statusChange = millis();
     }
@@ -76,7 +82,7 @@ public:
       case HC_WAIT_READ:
         if (_currentClient.available()) {
           if (_parseRequest(_currentClient)) {
-            _currentClient.setTimeout(WEB_STREAM_TIMEOUT_MS);
+            _currentClient.Stream::setTimeout(WEB_STREAM_TIMEOUT_MS); // мс, см. комментарий выше
             _contentLength = CONTENT_LENGTH_NOT_SET;
             _handleRequest();
           }
@@ -181,8 +187,9 @@ static bool otaRefused = false;  // запрос отвергнут на ста�
 static bool otaHeaderChecked = false; // заголовок образа по первой порции уже проверен
 static bool otaOriginOk = true;  // Origin запроса /update допустим (проверяется на первом чанке)
 
-// Мьютекс общего состояния (правило - в шапке namespace): создается в begin
-// до старта webTask, поэтому stateLock без него не вызывается на практике.
+// Мьютекс общего состояния (правило - в шапке namespace): создается в
+// begin до server.begin и старта webTask, при отказе создания веб не
+// запускается вовсе - обращения всегда идут под живым мьютексом.
 static SemaphoreHandle_t stateMtx = nullptr;
 
 // Телеметрия цикла loop: loopTask отмечает каждую итерацию в
@@ -770,16 +777,37 @@ public:
   }
 };
 
+// ETag страницы по RFC 9110: значение тега идет в двойных кавычках,
+// содержимое - версия прошивки.
+static const char PAGE_ETAG[] = "\"" FW_VERSION "\"";
+
+// Сверка If-None-Match с PAGE_ETAG: точное равенство, слабая форма W/"..."
+// и список тегов через запятую считаются совпадением (слабый префикс и
+// посторонние теги из списка игнорируются), "*" - любой вариант, у нас
+// он один.
+static bool etagMatches(const String& inm) {
+  if (inm.length() == 0) return false;
+  if (inm == "*") return true;
+  if (inm == PAGE_ETAG) return true;
+  String weak = "W/";
+  weak += PAGE_ETAG;
+  if (inm == weak) return true;
+  return inm.indexOf(PAGE_ETAG) >= 0; // тег среди перечисленных в списке
+}
+
 // Страница отдается одной записью с Content-Length вместо chunked-цикла из
 // десятков записей: меньше шансов упереться в ждущий сокет, нет копирования
 // тела чанками в оперативке. Кеш: ETag по версии прошивки, при совпадении
 // If-None-Match уходит 304 без тела - повторные визиты не качают страницу.
 static void sendPage() {
   const size_t total = sizeof(PAGE) - 1; // без завершающего нуля
-  server.sendHeader("Cache-Control", "max-age=86400");
-  server.sendHeader("ETag", FW_VERSION);
-  if (server.hasHeader("If-None-Match") &&
-      server.header("If-None-Match") == FW_VERSION) {
+  // no-cache, а не max-age: браузер каждый визит присылает If-None-Match,
+  // и совпавший ETag превращает ответ в 304 без тела - трафик тот же, а
+  // после OTA или правок страницы клиент гарантированно получает свежую
+  // версию вместо застрявшей на сутки закешированной.
+  server.sendHeader("Cache-Control", "no-cache");
+  server.sendHeader("ETag", PAGE_ETAG);
+  if (etagMatches(server.header("If-None-Match"))) {
     server.send(304, "text/html", ""); // тело не нужно: клиент возьмет из кеша
     return;
   }
@@ -878,14 +906,17 @@ void begin(const String& apPass) {
   server.onNotFound([]() {
     server.send(404, "application/json", "{\"ok\":false,\"error\":\"Не найдено\"}");
   });
-  server.begin();
 
-  // мьютекс состояния: создается до старта webTask, чтобы обработчики
-  // с первой же секунды работали по правилу stateMtx
+  // Мьютекс состояния: без него обработчики webTask остались бы без защиты
+  // - веб не запускается вовсе (ни сервер, ни задача), маска продолжает
+  // работать режимами и батареей из loopTask.
   stateMtx = xSemaphoreCreateMutex();
   if (stateMtx == nullptr) {
-    Serial.println("WEB: не создан мьютекс состояния, защита выключена");
+    Serial.println("WEB: не создан мьютекс состояния, веб-интерфейс отключен");
+    return;
   }
+  server.begin();
+
   // Задача веб-сервера: весь HTTP (отдача страницы, API, OTA) уходит из
   // loopTask, маска не застывает на время отдачи страницы. Приоритет 1 -
   // как у loopTask, справедливое деление тактов; стек 8192 байт хватает
