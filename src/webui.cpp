@@ -2,6 +2,8 @@
 #include <WebServer.h>
 #include <Update.h>
 #include <esp_system.h>
+#include <esp_timer.h>
+#include <esp_app_format.h>
 #include "webui.h"
 #include "page.h"
 #include "config.h"
@@ -21,6 +23,8 @@ static uint32_t apRestartAt = 0; // время отложенного перез
 static uint32_t otaRestartAt = 0; // время отложенной перезагрузки после OTA, 0 - не запланирована
 static String otaError;          // ошибка OTA, пустая - ошибки нет (живет от UPLOAD_FILE_START до ответа)
 static bool otaStarted = false;  // приходил UPLOAD_FILE_START (было multipart-поле с файлом)
+static bool otaRefused = false;  // запрос отвергнут на старте (уже запланирована перезагрузка), finish ответит 503
+static bool otaHeaderChecked = false; // заголовок образа по первой порции уже проверен
 static bool otaOriginOk = true;  // Origin запроса /update допустим (проверяется на первом чанке)
 
 // Имена отслеживаемых событий WiFi для диагностики поднятия радио (A25).
@@ -351,22 +355,98 @@ static String updateErrorRu() {
   return s;
 }
 
+// ===== Сторожевой таймер приема прошивки (A91) =====
+// Разбор multipart идет в loop: библиотечный _uploadReadByte ждет байт от
+// клиента без таймаута, подвисшая или оборванная передача навсегда вешает
+// loop. Одноразовый esp_timer перезапускается каждым колбэком порций;
+// если порций нет дольше OTA_WATCHDOG_MS - перезагрузка: образ еще не
+// активирован, маска поднимается на старой прошивке.
+static esp_timer_handle_t otaWatchdog = nullptr;
+
+static void otaWatchdogExpired(void* arg) {
+  (void)arg;
+  Serial.println("OTA: передача зависла, перезагрузка по сторожевому таймеру");
+  Serial.flush(); // хвост лога уходит в USB CDC до сброса
+  esp_restart();
+}
+
+// Запуск или перезапуск одноразового таймера (в IDF 4.4 нет esp_timer_restart,
+// поэтому стоп + новый старт). Остановка не идущего таймера - не ошибка.
+static void otaWatchdogKick() {
+  if (!otaWatchdog) {
+    esp_timer_create_args_t args = {};
+    args.callback = otaWatchdogExpired;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "ota_watchdog";
+    args.skip_unhandled_events = false;
+    if (esp_timer_create(&args, &otaWatchdog) != ESP_OK) {
+      otaWatchdog = nullptr;
+      return; // без сторожа загрузка продолжает работать как раньше
+    }
+  }
+  esp_timer_stop(otaWatchdog);
+  esp_timer_start_once(otaWatchdog, (uint64_t)OTA_WATCHDOG_MS * 1000ULL);
+}
+
+static void otaWatchdogCancel() {
+  if (otaWatchdog) esp_timer_stop(otaWatchdog);
+}
+
+// ===== Проверка заголовка образа (A90a, A92) =====
+// Смещения по структурам esp_app_format.h: esp_image_header_t (24 байта)
+// открывает образ magic-байтом 0xE9 и полем chip_id (у ESP32-C3 -
+// ESP_CHIP_ID_ESP32C3), за ним 8 байт заголовка первого сегмента, с offset
+// 0x20 в DROM лежит дескриптор приложения esp_app_desc_t с magic_word
+// ESP_APP_DESC_MAGIC_WORD. Проверяется по первой порции до записи во flash.
+static const size_t OTA_APP_DESC_OFFSET =
+    sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+
+static bool otaImageHeaderOk(const uint8_t* buf, size_t len) {
+  if (len < OTA_APP_DESC_OFFSET + sizeof(uint32_t)) return false; // порции WRITE всегда HTTP_UPLOAD_BUFLEN, это страховка
+  esp_image_header_t hdr;
+  memcpy(&hdr, buf, sizeof(hdr)); // packed-структура, копирование без выравнивания
+  if (hdr.magic != ESP_IMAGE_HEADER_MAGIC) return false;
+  if (hdr.chip_id != (esp_chip_id_t)ESP_CHIP_ID_ESP32C3) return false;
+  uint32_t magicWord = (uint32_t)buf[OTA_APP_DESC_OFFSET] |
+                       ((uint32_t)buf[OTA_APP_DESC_OFFSET + 1] << 8) |
+                       ((uint32_t)buf[OTA_APP_DESC_OFFSET + 2] << 16) |
+                       ((uint32_t)buf[OTA_APP_DESC_OFFSET + 3] << 24);
+  return magicWord == (uint32_t)ESP_APP_DESC_MAGIC_WORD;
+}
+
 // Прием файла прошивки: WebServer сам разбирает multipart и отдает порции
 // по HTTP_UPLOAD_BUFLEN, здесь они пишутся в свободную OTA-партицию.
 // /update - единственный POST без лимита HTTP_MAX_BODY (EXEMPT): тело любого
 // размера стримится чанками во flash и целиком в оперативке не хранится,
 // postAllowed() для него не вызывается. Origin проверяется на первом чанке,
 // чтобы отвергнутое тело вообще не писалось во flash (читается в никуда).
-// Проверку magic-байта 0xE9 делает сам Update при первой записи.
+// Заголовок образа (0xE9, chip_id ESP32-C3, дескриптор приложения) сверяется
+// по первой порции WRITE до записи во flash; файлы меньше OTA_MIN_IMAGE_SIZE
+// отбраковываются в END - end(true) активировал бы мусор (A90).
 static void handleUpdateUpload() {
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
     otaStarted = true;
     otaError = "";
+    otaRefused = false;
+    otaHeaderChecked = false;
+    otaWatchdogKick(); // A91: сторож armится с началом приема и перезапускается каждым колбэком
+    if (otaRestartAt != 0) {
+      // перезагрузка после прошлой загрузки уже запланирована: новая сессия
+      // не начинается, тело пропускается, finish ответит 503 (A93)
+      otaRefused = true;
+      Serial.println("OTA: отказ, перезагрузка уже запланирована");
+      return;
+    }
     otaOriginOk = originAllowed();
     if (!otaOriginOk) {
       Serial.println("OTA: отказ, недопустимый Origin");
       return;
+    }
+    if (Update.isRunning()) {
+      // незакрытая прошлая сессия (обрыв без finish): освобождаем ее буфер
+      Serial.println("OTA: прошлый прием не закрыт, сброс сессии Update");
+      Update.abort();
     }
     Serial.printf("OTA: прием файла %s\n", upload.filename.c_str());
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
@@ -374,39 +454,73 @@ static void handleUpdateUpload() {
     }
     return;
   }
-  if (!otaOriginOk) return; // запрос уже отвергнут, чанки пропускаются
+  if (otaRefused || !otaOriginOk) return; // запрос уже отвергнут, чанки пропускаются
   if (otaError.length() > 0) {
     if (Update.isRunning()) Update.end(false);
     return;
   }
   if (upload.status == UPLOAD_FILE_WRITE) {
+    otaWatchdogKick();
+    if (!otaHeaderChecked) {
+      // первая порция файла: до записи во flash сверяем заголовок образа
+      otaHeaderChecked = true;
+      if (!otaImageHeaderOk(upload.buf, upload.currentSize)) {
+        Serial.println("OTA: заголовок образа не сошелся, запись отменена");
+        otaError = "Файл не является прошивкой ESP32-C3";
+        Update.end(false);
+        return;
+      }
+    }
     if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
       otaError = "Ошибка записи: " + updateErrorRu();
       Update.end(false);
     }
   } else if (upload.status == UPLOAD_FILE_END) {
+    otaWatchdogKick();
     Serial.printf("OTA: принято %u байт\n", (unsigned)upload.totalSize);
+    if (upload.totalSize < OTA_MIN_IMAGE_SIZE) {
+      // меньше секторного буфера Update: ни один сектор не доходит до flash,
+      // end(true) писал бы из несуществующего skip-буфера и активировал мусор
+      otaError = "Файл слишком мал для прошивки";
+      Update.end(false);
+    }
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
-    otaError = "Передача файла прервана";
+    // разбор тела оборвался: ответа клиенту не будет, сессия закрывается
+    // и состояние сбрасывается, чтобы не протекло в следующий запрос (A93)
+    Serial.println("OTA: передача прервана");
     Update.end(false);
+    otaWatchdogCancel();
+    otaStarted = false;
+    otaError = "";
   }
 }
 
-// Финал /update: вызывается после разбора всего тела. Успех - конец записи,
-// JSON с FW_VERSION и отложенная перезагрузка (существующий millis-механизм
-// отложенных действий, как у перезапуска AP): за OTA_REBOOT_DELAY_MS ответ
-// успевает уйти, обрыв соединения при перезагрузке страница переживает
-// повторными опросами /api/state.
+// Финал /update: вызывается после разбора всего тела. multipart-запрос
+// приходит сюда после upload-колбэков; не-multipart тело (curl без
+// Content-Type multipart, пустое тело) доходит сюда напрямую по
+// OtaRequestHandler с canRaw() = false и получает 400 (A89). Успех - конец
+// записи, JSON с FW_VERSION и отложенная перезагрузка (существующий
+// millis-механизм отложенных действий, как у перезапуска AP): за
+// OTA_REBOOT_DELAY_MS ответ успевает уйти, обрыв соединения при
+// перезагрузке страница переживает повторными опросами /api/state.
 static void handleUpdateFinish() {
+  otaWatchdogCancel(); // тело разобрано целиком, сторож больше не нужен (A91)
   bool ok = false;
-  if (!otaOriginOk || !originAllowed()) {
+  if (otaRefused) {
+    server.send(503, "application/json", "{\"ok\":false,\"error\":\"Идет перезагрузка\"}");
+  } else if (!otaOriginOk || !originAllowed()) {
     server.send(403, "application/json", "{\"ok\":false,\"error\":\"Недопустимый Origin\"}");
   } else if (otaError.length() > 0) {
     Serial.printf("OTA: ошибка: %s\n", otaError.c_str());
     sendOk(false, otaError.c_str());
   } else if (!otaStarted) {
-    // multipart с файлом не приходил (не тот Content-Type или пустое тело)
-    sendOk(false, "Файл прошивки не получен");
+    // multipart-поля с файлом не было: не тот Content-Type или пустое тело
+    sendOk(false, "Ожидается multipart/form-data с файлом прошивки");
+  } else if (Update.progress() == 0) {
+    // ни один сектор не дошел до flash: end(true) писал бы из несуществующего
+    // skip-буфера и активировал пустой образ (A90c)
+    if (Update.isRunning()) Update.end(false);
+    sendOk(false, "Данные прошивки не записаны");
   } else if (!Update.end(true)) {
     String e = "Не удалось завершить запись: " + updateErrorRu();
     Serial.printf("OTA: ошибка: %s\n", e.c_str());
@@ -414,7 +528,10 @@ static void handleUpdateFinish() {
   } else {
     ok = true;
   }
-  otaStarted = false;
+  otaStarted = false; // состояние сессии живет ровно один запрос (A93)
+  otaError = "";
+  otaRefused = false;
+  otaHeaderChecked = false;
   if (!ok) return;
   Serial.printf("OTA: образ записан, версия %s, перезагрузка через %u мс\n",
                 FW_VERSION, (unsigned)OTA_REBOOT_DELAY_MS);
@@ -424,6 +541,34 @@ static void handleUpdateFinish() {
   s += "\"}";
   server.send(200, "application/json", s);
 }
+
+// Маршрут /update через свой обработчик (A89): у FunctionRequestHandler
+// (server.on с upload-колбэком) canRaw() = true для POST, и не-multipart
+// тело уходит в raw-ветку _parseRequest, где upload-колбэк зовется при
+// не созданном _currentUpload - разыменование нуля и паника. Этот обработчик
+// отвечает только за POST /update: upload-колбэк вызывается исключительно
+// из multipart-разбора (там _currentUpload уже создан), raw-ветка запрещена,
+// не-multipart тело читается библиотекой как обычное и попадает в
+// handleUpdateFinish с ответом 400.
+class OtaRequestHandler : public RequestHandler {
+public:
+  bool canHandle(HTTPMethod method, String uri) override {
+    return method == HTTP_POST && uri == "/update";
+  }
+  bool canUpload(String uri) override {
+    return uri == "/update";
+  }
+  bool canRaw(String) override {
+    return false;
+  }
+  bool handle(WebServer&, HTTPMethod, String) override {
+    handleUpdateFinish();
+    return true;
+  }
+  void upload(WebServer&, String, HTTPUpload&) override {
+    handleUpdateUpload();
+  }
+};
 
 // Страница отдается чанками: полная копия PAGE в оперативке не создается.
 static void sendPage() {
@@ -491,9 +636,9 @@ void begin(const String& apPass) {
   server.on("/api/history", HTTP_GET, handleHistory);
   server.on("/api/password", HTTP_POST, handlePassword);
   server.on("/api/speed", HTTP_POST, handleSpeed);
-  // OTA-загрузка: третий аргумент - обработчик конца, четвертый - колбэк
-  // чанков multipart-тела (см. handleUpdateUpload)
-  server.on("/update", HTTP_POST, handleUpdateFinish, handleUpdateUpload);
+  // OTA-загрузка идет через OtaRequestHandler (A89): handle() - финал запроса,
+  // upload() - чанки multipart-тела, см. класс выше
+  server.addHandler(new OtaRequestHandler());
   server.onNotFound([]() {
     server.send(404, "application/json", "{\"ok\":false,\"error\":\"Не найдено\"}");
   });

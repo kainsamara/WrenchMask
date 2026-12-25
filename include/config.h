@@ -150,3 +150,7 @@ static_assert(TEXT_SPACE_COLS >= 1 && TEXT_SPACE_COLS <= 8 &&
 #define NVS_KEY_HISTORY "history"  // история фраз через \n
 #define NVS_KEY_ASPEED "aspeed"    // множитель скорости анимаций
 #define HISTORY_MAX 10             // максимум фраз в истории
+
+// ===== OTA-загрузка =====
+#define OTA_WATCHDOG_MS 30000UL    // сторожевой таймер приема прошивки, мс: без порций файла дольше этого времени маска перезагружается (библиотечный разбор multipart ждет байты без таймаута и вешает loop)
+#define OTA_MIN_IMAGE_SIZE 4096    // минимальный размер принимаемого файла прошивки, байт: короче отбраковывается до активации образа

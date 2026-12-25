@@ -47,11 +47,12 @@ void setup() {
   // Отдельный вызов esp_log_level_set не нужен: уровень INFO вырезан на
   // компиляции ядра и вызов ничего не менял (A33).
   Serial.setDebugOutput(true);
-  Serial.println("WrenchMask 2.0");
+  Serial.println("WrenchMask");
   // дата сборки берется из макросов компилятора: описание приложения в OTADATA
-  // могло нести дату сборки ядра, а не этой прошивки (A34)
-  Serial.printf("BOOT rst=%d build=%s %s\n", (int)esp_reset_reason(),
-                __DATE__, __TIME__);
+  // могло нести дату сборки ядра, а не этой прошивки (A34). Версия - из
+  // FW_VERSION, чтобы по монитору было видно, какая прошивка поднялась (A94)
+  Serial.printf("BOOT v%s rst=%d build=%s %s\n", FW_VERSION,
+                (int)esp_reset_reason(), __DATE__, __TIME__);
 
   Display::begin();
   Storage::begin();

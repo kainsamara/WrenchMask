@@ -9,7 +9,7 @@ static const char PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>WrenchMask 2.0</title>
+<title>WrenchMask</title>
 <style>
 :root{color-scheme:dark;--bg:#0F172A;--card:#1B2336;--fg:#F8FAFC;--muted:#94A3B8;--bd:#334155;--ac:#22C55E;--acd:#166534;--err:#EF4444}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -60,7 +60,7 @@ button:active{background:#1E2C44}
 </head>
 <body>
 <header>
-<h1>WrenchMask <small>2.0</small></h1>
+<h1>WrenchMask</h1>
 <div id="vbat">-.- В</div>
 </header>
 
@@ -115,6 +115,7 @@ button:active{background:#1E2C44}
 <input type="file" id="otafile" accept=".bin" aria-label="Файл прошивки .bin">
 <button class="primary" id="otasend" type="submit" disabled>Обновить</button>
 </form>
+<div class="hint">Файл .bin из папки dist. Во время загрузки анимация маски останавливается.</div>
 <progress id="otaprogress" max="100" value="0" hidden aria-label="Прогресс обновления прошивки"></progress>
 <div class="hint" id="otahint"></div>
 </section>
@@ -268,8 +269,9 @@ function otaPoll(n){
   fetch("/api/state").then(function(r){return r.json()}).then(function(s){
     applyState(s);
     $("otaprogress").hidden=true;
-    $("otahint").textContent="Готово. Версия "+(s.fw||"?");
-    showMsg("Прошивка обновлена",true);
+    // версия берется из опроса поднявшейся маски, а не из ответа /update (A94)
+    $("otahint").textContent="Обновление завершено. Версия "+(s.fw||"?");
+    showMsg("Обновление завершено",true);
     otaReset();
   }).catch(function(){
     if(n>0){setTimeout(function(){otaPoll(n-1)},1500);return}
@@ -295,6 +297,7 @@ $("otaform").addEventListener("submit",function(e){
   $("otahint").textContent="Загрузка 0%";
   var x=new XMLHttpRequest();
   x.open("POST","/update");
+  x.timeout=120000; // большая прошивка по медленному WiFi пишется дольше дефолтных 60 с (A94)
   x.upload.onprogress=function(ev){
     if(!ev.lengthComputable)return;
     var p=Math.min(100,Math.round(ev.loaded/ev.total*100));
