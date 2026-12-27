@@ -188,11 +188,11 @@ section{padding:var(--s5)}
 var LIM={maxlen:150,passmin:8,passmax:63,picmode:10,vlow:2.7,speed:0.5,speedmin:0.25,speedmax:3.0,speedstep:0.05},POLLMS=5000;
 var speedDrag=false,speedPending=false,speedSendTimer=null;
 var MODES=[
-[0,"Главная","кресты и круги"],[1,"Строка","бегущий текст"],
-[2,"Мимими","мигание линий"],[3,"Миг","короткая вспышка"],
-[4,"Тревога","восклицания"],[5,"Вопрос","знаки вопроса"],
-[6,"Сердца","пульс"],[7,"Козел","GoGoat"],
-[8,"Фак","FuckYou"],[9,"Скобки","уголки"],[10,"Картинка","листается"]];
+[0,"X X -> O O",""],[1,"Строка","Бегущий текст"],
+[2,"^ ^",""],[3,"~ ^",""],
+[4,"! !",""],[5,"? ?",""],
+[6,"Сердца","Пульсируют"],[7,"Коза",""],
+[8,"Факушки",""],[9,"> <",""],[10,"Картинка","Листается"]];
 var $=function(id){return document.getElementById(id)};
 var msgTimer=null;
 function showMsg(text,ok){var m=$("msg");m.textContent=text;m.className=ok?"ok":"err";m.style.display="block";clearTimeout(msgTimer);msgTimer=setTimeout(function(){m.style.display="none"},3000)}
